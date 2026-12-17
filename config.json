@@ -1,0 +1,22 @@
+{
+  "project": "../my-project",
+  "codex": "codex",
+  "conda": "conda",
+  "conda_env": "",
+  "gpus": [0, 1],
+  "metric": "Dice",
+  "mode": "max",
+  "target": 0.9,
+  "patience": 8,
+  "max_rounds": 5,
+  "max_repairs": 2,
+  "max_searches": 8,
+  "max_retries": 3,
+  "model_seconds": 1800,
+  "session_rollover_rounds": 3,
+  "quota_seconds": 18000,
+  "quota_grace_seconds": 300,
+  "quota_retry_seconds": 600,
+  "quota_max_delay_seconds": 1800,
+  "exclude": ["data", "datasets", "checkpoints", "outputs", "wandb", ".env", "*.pt", "*.ckpt"]
+}

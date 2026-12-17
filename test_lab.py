@@ -1,0 +1,195 @@
+import json
+import os
+import fcntl
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import lab
+
+
+class LabTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.root = self.base / "run"
+        project = self.base / "project"
+        shutil.copytree(lab.HERE / "tests", project)
+        fake = project / "fake.py"
+        fake.chmod(0o700)
+        for name in ("task.md", "AGENTS.md"):
+            (project / name).write_text("TESTTASK")
+        self.config = lab.read(lab.HERE / "config.json")
+        self.config.update(project=str(project), codex=str(fake), patience=2)
+        self.events = self.base / "events"
+
+    def cli(self, action, background=False):
+        path = self.base / "config.json"
+        lab.write(path, self.config)
+        command = [
+            sys.executable,
+            str(lab.HERE / "lab.py"),
+            action,
+            str(self.root),
+            "--config",
+            str(path),
+        ]
+        env = dict(
+            os.environ, HOME=str(self.base), ALL_PROXY="invalid", https_proxy="invalid"
+        )
+        if background:
+            return subprocess.Popen(command, env=env)
+        return subprocess.check_output(command, timeout=12, env=env)
+
+    def wait_for(self, condition):
+        for attempt in range(250):
+            if condition():
+                return
+            time.sleep(0.02)
+        self.fail("timeout")
+
+    def state(self):
+        return lab.read(self.root / "state.json")
+
+    def test_crash_and_repair(self):
+        process = self.cli("start", True)
+        self.wait_for(
+            lambda: self.events.exists() and "start" in self.events.read_text()
+        )
+        process.kill()
+        process.wait()
+        with (self.base / ".codex-lab.gate").open("a") as gate:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.cli("resume")
+        state = json.loads(self.cli("status"))
+        self.assertEqual(state["reason"], "target")
+        self.assertEqual(state["repairs"], 1)
+        self.assertEqual(state["searches"], 3)
+        self.assertEqual(state["history"][0][0]["codes"], {"train": 17})
+        self.assertEqual(state["history"][0][0]["error"], "cuda_oom")
+        self.assertIn("0.95", (self.root / "report.md").read_text())
+        timeline = [line.split()[0] for line in self.events.read_text().splitlines()]
+        self.assertCountEqual(timeline[1:3], ["start0", "start1"])
+        self.assertEqual(
+            timeline[:1] + timeline[3:],
+            ["model", "end1", "model", "start0", "end0", "model"],
+        )
+
+    def test_stop_and_cap(self):
+        self.config.update(max_repairs=0)
+        process = self.cli("start", True)
+        self.wait_for(
+            lambda: self.events.exists() and "start" in self.events.read_text()
+        )
+        self.cli("stop")
+        self.assertEqual(process.wait(timeout=6), 0)
+        self.assertEqual(self.events.read_text().count("model"), 1)
+        self.cli("resume")
+        self.assertEqual(self.state()["reason"], "repair_limit")
+
+    def test_quota_restart(self):
+        (self.base / "fault").write_text("usage limit reached")
+        process = self.cli("start", True)
+        self.wait_for(
+            lambda: (self.root / "state.json").exists()
+            and self.state()["phase"] == "waiting"
+        )
+        process.kill()
+        process.wait()
+        state = self.state()
+        self.assertAlmostEqual(state["retry_at"] - time.time(), 800, delta=4)
+        process = self.cli("resume", True)
+        time.sleep(0.25)
+        self.assertIsNone(process.poll())
+        self.assertEqual(self.events.read_text().count("model"), 1)
+        process.kill()
+        process.wait()
+        state = self.state()
+        state.update(
+            retry_at=time.time() + 0.15,
+            quota_deadline_at=time.time() + 0.15,
+            quota_timeout_pending=True,
+        )
+        lab.write(self.root / "state.json", state)
+        self.cli("resume")
+        self.assertEqual(self.state()["reason"], "quota_timeout")
+        self.assertEqual(self.state()["phase"], "done")
+        self.assertEqual(self.events.read_text().count("model"), 1)
+
+    def test_quota_retry_schedule(self):
+        state = {"phase": "model", "retries": 0}
+        with patch("lab.time.time", return_value=1_000):
+            lab.wait_after_quota(
+                state, self.config, {"error": "quota", "retry_at": 19_000}
+            )
+        self.assertEqual(state["retry_at"], 19_300)
+        self.assertEqual(state["quota_deadline_at"], 20_800)
+        with patch("lab.time.time", return_value=19_301):
+            lab.wait_after_quota(state, self.config, {"error": "quota"})
+        self.assertEqual(state["retry_at"], 19_901)
+        with patch("lab.time.time", return_value=19_902):
+            lab.wait_after_quota(state, self.config, {"error": "quota"})
+        self.assertEqual(state["retry_at"], 20_502)
+        with patch("lab.time.time", return_value=20_503):
+            lab.wait_after_quota(state, self.config, {"error": "quota"})
+        self.assertEqual(state["retry_at"], 20_800)
+        self.assertTrue(state["quota_timeout_pending"])
+
+    def test_auth_pause(self):
+        (self.base / "fault").write_text("unauthorized")
+        self.cli("start")
+        self.assertEqual(self.state()["reason"], "auth")
+        self.assertEqual(self.state()["phase"], "paused")
+
+    def test_classification(self):
+        self.assertEqual(lab.command_error("connection timed out"), "network")
+        self.assertEqual(lab.command_error("invalid data"), "program")
+        self.assertAlmostEqual(
+            lab.reset_time("unknown", 3600) - time.time(), 3600, delta=1
+        )
+        self.assertEqual(
+            lab.limit(dict(history=[], round=5, searches=5), self.config), "round_limit"
+        )
+        self.assertEqual(
+            lab.limit(dict(history=[], round=4, searches=8), self.config),
+            "search_limit",
+        )
+        legacy = self.config.copy()
+        legacy["quota_seconds"] = 21600
+        for key in (
+            "quota_grace_seconds",
+            "quota_retry_seconds",
+            "quota_max_delay_seconds",
+        ):
+            legacy.pop(key)
+        lab.validate_config(legacy)
+        self.assertEqual(legacy["quota_seconds"], 18000)
+        self.assertEqual(legacy["quota_grace_seconds"], 300)
+
+    def test_model_timeout(self):
+        self.config.update(model_seconds=1)
+        (self.base / "fault").write_text("sleep")
+        self.cli("start")
+        self.assertEqual(self.state()["reason"], "model_killed")
+        self.assertEqual(self.state()["round"], 0)
+
+    def test_cross_run_gate(self):
+        (self.base / "fault").write_text("unauthorized")
+        with (self.base / ".codex-lab.gate").open("a") as gate:
+            fcntl.flock(gate, fcntl.LOCK_SH)
+            process = self.cli("start", True)
+            self.wait_for(
+                lambda: (self.root / "state.json").exists()
+                and self.state()["phase"] == "model"
+            )
+            time.sleep(0.2)
+            self.assertFalse(self.events.exists())
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertEqual(self.state()["reason"], "auth")

@@ -1,0 +1,430 @@
+import argparse
+import fcntl
+import hashlib
+import os
+import shutil
+from pathlib import Path
+import subprocess
+import sys
+import time
+import uuid
+
+import lab
+from proxy_manager import ProxyError, ProxyManager, locked
+
+STORE = Path.home() / ".local/state/codex-lab/projects"
+CONFIG = Path.home() / ".config/codex-lab/config.yaml"
+
+
+def location(project):
+    return STORE / hashlib.sha256(os.fsencode(project)).hexdigest()
+
+
+def proxy_command(action):
+    import yaml
+
+    path = CONFIG if CONFIG.exists() else lab.HERE / "config.yaml"
+    config = yaml.safe_load(path.read_text()).get("proxy", {})
+    manager = ProxyManager(config)
+    if not manager.enabled:
+        raise ValueError("代理管理未启用")
+    if action == "keep-on":
+        manager.hold.touch()
+        with locked(manager.mutex):
+            manager.start()
+        print(f"代理保持开启：{config['url']}；执行 codex-agent proxy auto 恢复自动关闭")
+    elif action == "auto":
+        manager.hold.unlink(missing_ok=True)
+        print("代理恢复自动管理；将在下一次模型阶段结束且无 Agent 租约时关闭")
+    else:
+        mode = "人工保持开启" if manager.hold.exists() else "自动管理"
+        listening = "正在监听" if manager.listening() else "未监听"
+        print(f"{mode}，{config['url']} {listening}")
+
+
+def current(directory):
+    pointer = directory / "current.json"
+    if pointer.exists():
+        return directory / lab.read(pointer)
+    return None
+
+
+def apply_reload(root):
+    if lab.read(root / "state.json")["phase"] not in ("ready", "waiting", "paused"):
+        raise ValueError("未到安全边界，不修改配置。请用普通 resume 接回原任务")
+    lab.reload_config(root, lab.read(root / "config.json"), force=True)
+
+
+def queue_resume(root, project, log):
+    pending = root / "pending-resume.json"
+    if pending.exists():
+        raise ValueError("已登记自动恢复；再次 stop 可以取消")
+    lab.updated_config(lab.read(root / "config.json"), force=True)
+    token = uuid.uuid4().hex
+    process = subprocess.Popen(
+        [sys.executable, "-E", "-u", __file__, "_after_stop", str(root), token],
+        cwd=project,
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+    )
+    lab.write(pending, {"token": token, "pid": process.pid})
+    lab.log_event(root, f"queued reload after stop PID={process.pid}")
+    print(f"已登记安全停止后重载并恢复 PID={process.pid}，再次 stop 可取消")
+
+
+def after_stop(root, token):
+    pending = root / "pending-resume.json"
+    with (root / "scheduler.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with locked(root.parent / "project.lock"):
+            if not pending.exists() or lab.read(pending)["token"] != token:
+                return
+            pending.unlink()
+            if current(root.parent) != root or not (root / "STOP").exists():
+                return
+            apply_reload(root)
+            (root / "STOP").unlink()
+            lab.log_event(root, "resuming after safe stop")
+        lab.run(root, True, os.dup(lock.fileno()))
+
+
+def background(root, project, action, conda=None, reload_config=False):
+    with (root / "scheduler.lock").open("a") as lock, (root / "scheduler.log").open(
+        "a"
+    ) as log:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if reload_config and (root / "STOP").exists():
+                return queue_resume(root, project, log)
+            raise ValueError("调度器正在运行，请用 codex-agent status 查看") from None
+        if action == "resume":
+            if reload_config:
+                apply_reload(root)
+            (root / "pending-resume.json").unlink(missing_ok=True)
+            if conda:
+                state = lab.read(root / "state.json")
+                if state["phase"] not in ("ready", "paused", "waiting"):
+                    raise ValueError(
+                        "当前阶段可能仍有工作进程，不能切换环境；请先正常恢复并在安全边界停止"
+                    )
+                config = lab.read(root / "config.json")
+                old = config.get("conda_env") or sys.executable
+                lab.set_conda(config, conda)
+                backup = root / ("config-before-conda-" + uuid.uuid4().hex + ".json")
+                lab.write(backup, lab.read(root / "config.json"))
+                lab.write(root / "config.json", config)
+                lab.log_event(root, f"conda: {old} -> {conda}; backup={backup.name}")
+            (root / "STOP").unlink(missing_ok=True)
+        lab.log_event(root, f"{action} project={project}")
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-E",
+                "-u",
+                str(lab.HERE / "lab.py"),
+                "_background",
+                str(root),
+                action,
+                str(lock.fileno()),
+            ],
+            cwd=project,
+            pass_fds=(lock.fileno(),),
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        print(f"后台调度器 PID={process.pid}\n项目：{project}\n运行目录：{root}")
+
+
+def start(args, project, directory, previous):
+    if previous and (
+        lab.read(previous / "state.json")["phase"] != "done" or lab.running(previous)
+    ):
+        raise ValueError(
+            "已有未结束任务，请用 codex-agent status 查看，或 codex-agent resume 恢复"
+        )
+    task = project / args.task
+    if not task.is_file():
+        raise ValueError(f"找不到任务文件 {task}，可先运行 codex-agent init")
+    if not task.read_text().strip():
+        raise ValueError(f"任务文件为空：{task}")
+    config = args.config or (CONFIG if CONFIG.exists() else lab.HERE / "config.yaml")
+    root = directory / (time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:10])
+    options = project / "codex-agent.yaml"
+    lab.initialize(
+        root,
+        config.resolve(),
+        project,
+        task,
+        options if not args.config and options.is_file() else None,
+    )
+    lab.write(directory / "current.json", root.name)
+    background(root, project, "start")
+
+
+def summary(root):
+    state = lab.read(root / "state.json")
+    running = lab.running(root)
+    if state["phase"] == "done":
+        label = "已结束"
+    elif (root / "STOP").exists():
+        label = "正在安全停止" if running else "已停止"
+        if (root / "pending-resume.json").exists():
+            label += "（已登记重载并恢复）"
+    else:
+        label = "运行中" if running else "调度器未运行"
+    return f"{label} phase={state['phase']} round={state['round']} {state.get('reason','')}"
+
+
+def live(pid):
+    return bool(pid and Path(f"/proc/{pid}").exists())
+
+
+def status(root):
+    state = lab.status(root)
+    config = lab.read(root / "config.json")
+    print(f"项目：{config['project']}\n运行目录：{root}\n{summary(root)}")
+    print(f"实际存储：{root.resolve()}")
+    free = shutil.disk_usage(root).free / 1024**3
+    print(f"运行盘可用：{free:.2f} GiB（保护阈值 {config.get('min_free_gib', 0)} GiB）")
+    if state["phase"] == "paused":
+        detail = state.get("pause_detail")
+        if (
+            not detail
+            and state.get("reason") == "config_error"
+            and (root / "scheduler.log").is_file()
+        ):
+            for line in reversed(lab.tail(root / "scheduler.log").splitlines()):
+                if "config error: " in line:
+                    detail = line.partition("config error: ")[2]
+                    break
+        print("暂停原因：", detail or state.get("reason", "详见 scheduler.log"))
+    print("训练环境：", config.get("conda_env") or sys.executable)
+    print(
+        "自动重载：",
+        bool(config.get("auto_reload")),
+        "总预算（轮次/组数/修复）：",
+        config["max_rounds"],
+        config["max_searches"],
+        config["max_repairs"],
+    )
+    print(
+        "主模型：",
+        config.get("model", "继承 CLI"),
+        "修复回退：",
+        config.get("fallback_model", "未配置"),
+        f"（失败修复 {config.get('fallback_after_repairs', 1)} 次后）",
+        "推理强度：",
+        config.get("reasoning_effort", "继承 CLI"),
+        "Session轮换：",
+        f"每 {config.get('session_rollover_rounds', 0)} 轮"
+        if config.get("session_rollover_rounds")
+        else "关闭",
+    )
+    if state.get("retry_at"):
+        print("下次允许重试：", time.ctime(state["retry_at"]))
+    if state.get("quota_deadline_at"):
+        print("额度恢复最晚等待：", time.ctime(state["quota_deadline_at"]))
+    active = False
+    for folder, worker in state["workers"].items():
+        if "done.json" in worker:
+            continue
+        if live(worker.get("pid.json")):
+            active = True
+        if "job.json" in worker:
+            stage = "evaluate" if "evaluate.pid.json" in worker else "train"
+            pid = worker.get(stage + ".pid.json")
+            print(
+                f"GPU {worker['job.json']['gpu']} {stage} PID={pid if live(pid) else '-'} {folder}"
+            )
+    print(
+        f"Codex：{'运行中' if active else '未运行'} Session ID={state['session'] or '-'}"
+    )
+    proxy = ProxyManager(config.get("proxy", {}))
+    if not proxy.enabled:
+        print("代理：未托管")
+    else:
+        try:
+            identity, _ = proxy.identity()
+            managed = (
+                proxy.owner.exists() and lab.read(proxy.owner)["listener"] == identity
+            )
+            print(
+                "代理：",
+                proxy.config["url"],
+                "托管监听" if managed else "外部监听" if identity else "未发现监听",
+            )
+        except OSError:
+            print("代理：无法读取本机监听状态")
+    print("配置 GPU：", ",".join(config["gpus"]))
+    try:
+        stats = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "-i",
+                ",".join(config["gpus"]),
+                "--query-gpu=index,utilization.gpu,memory.used,memory.total",
+                "--format=csv",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        print(stats.strip())
+    except (OSError, subprocess.SubprocessError):
+        print("GPU 实时利用率不可用")
+
+
+def logs(root, follow):
+    offsets = {}
+    while True:
+        paths = [root / "scheduler.log"]
+        paths.extend(sorted(root.glob("round-*/job-*/*.log")))
+        paths.extend(sorted(root.glob("call-*/*.log")))
+        paths.extend(sorted(root.glob("call-*/events.jsonl")))
+        for path in paths:
+            size = path.stat().st_size
+            offset = offsets.get(path, max(0, size - 16384))
+            if size <= offset:
+                continue
+            with path.open("rb") as stream:
+                stream.seek(offset)
+                data = stream.read(size - offset)
+                offsets[path] = stream.tell()
+            output = data.decode(errors="replace")
+            if path.name == "events.jsonl":
+                rendered = []
+                for line in output.splitlines():
+                    try:
+                        event = lab.json.loads(line)
+                    except ValueError:
+                        continue
+                    item = event.get("item", {})
+                    kind = item.get("type")
+                    if kind == "agent_message" and event["type"] == "item.completed":
+                        rendered.append("Codex: " + item.get("text", ""))
+                    elif kind == "command_execution" and event["type"] == "item.started":
+                        rendered.append("执行: " + item.get("command", ""))
+                    elif kind == "command_execution" and event["type"] == "item.completed":
+                        rendered.append(f"命令结束 exit={item.get('exit_code')}")
+                    elif kind == "file_change" and event["type"] == "item.completed":
+                        files = ", ".join(
+                            change.get("path", "") for change in item.get("changes", [])
+                        )
+                        rendered.append("修改: " + files)
+                    elif event.get("type") in ("error", "turn.failed"):
+                        rendered.append("Codex错误: " + str(event.get("message", event)))
+                output = "\n".join(rendered)
+                if output:
+                    output += "\n"
+                else:
+                    continue
+            print(f"==> {path.relative_to(root)} <==", flush=True)
+            print(output, end="", flush=True)
+        if not follow:
+            return
+        time.sleep(0.5)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="codex-agent", description="管理当前项目的 Codex Lab 实验"
+    )
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser(
+        "mail-setup", help="本机密钥环设置 QQ 邮箱授权码，验证登录并补发通知"
+    )
+    commands.add_parser("mail-retry", help="补发未发送的任务通知")
+    proxy = commands.add_parser("proxy", help="管理本机共享代理的人工占用")
+    proxy.add_argument("proxy_action", choices=("keep-on", "auto", "status"))
+    for action in ("start", "status", "logs", "stop", "resume", "list", "init"):
+        command = commands.add_parser(action)
+        if action != "list":
+            command.add_argument("--project", type=Path, default=Path.cwd())
+        if action == "start":
+            command.add_argument("--task", type=Path, default=Path("task.md"))
+            command.add_argument("--config", type=Path)
+        if action == "logs":
+            command.add_argument("-f", "--follow", action="store_true")
+        if action == "resume":
+            options = command.add_mutually_exclusive_group()
+            options.add_argument(
+                "--reload-config",
+                action="store_true",
+                help="重载项目 YAML 并启用轮次间热更新；安全停止中则排队",
+            )
+            options.add_argument(
+                "--conda", help="仅在安全阶段显式更换后续训练和评估环境"
+            )
+    args = parser.parse_args()
+    if args.action in ("mail-setup", "mail-retry"):
+        action = "setup" if args.action == "mail-setup" else "flush"
+        os.execv(
+            "/usr/bin/python3",
+            ["python3", "-I", str(lab.HERE / "mail_notice.py"), action],
+        )
+    if args.action == "proxy":
+        proxy_command(args.proxy_action)
+        return
+    if args.action == "list":
+        for path in sorted(STORE.glob("*/*/state.json")):
+            root = path.parent
+            print(lab.read(root / "config.json")["project"], root.name, summary(root))
+        return
+    project = args.project.resolve()
+    if args.action == "init":
+        with (project / "task.md").open("x") as stream:
+            stream.write((lab.HERE / "templates/task.md").read_text())
+        print(project / "task.md")
+        return
+    if STORE.is_symlink() and not STORE.is_dir():
+        parser.error("实验存储不可用，请检查数据盘挂载和软链接")
+    directory = location(project)
+    if args.action == "start":
+        if (
+            not project.is_dir()
+            or STORE.is_relative_to(project)
+            or project.is_relative_to(STORE)
+            or STORE.resolve().is_relative_to(project)
+            or project.is_relative_to(STORE.resolve())
+        ):
+            parser.error("请指定独立的科研项目目录，不能与任务存储目录重叠")
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not directory.exists():
+        parser.error("该项目尚无任务")
+    with locked(directory / "project.lock"):
+        root = current(directory)
+        if args.action == "start":
+            return start(args, project, directory, root)
+        if not root:
+            parser.error("该项目尚无任务")
+        if args.action in ("stop", "resume"):
+            if lab.read(root / "state.json")["phase"] == "done":
+                parser.error("任务已完成，不会重复执行")
+            if args.action == "stop":
+                (root / "pending-resume.json").unlink(missing_ok=True)
+                (root / "STOP").touch()
+                lab.log_event(root, "stop requested")
+                print("已请求安全停止，等待当前阶段完成")
+                return
+            return background(root, project, "resume", args.conda, args.reload_config)
+    if args.action == "logs":
+        logs(root, args.follow)
+    else:
+        status(root)
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:2] == ["_after_stop"]:
+            after_stop(Path(sys.argv[2]), sys.argv[3])
+        else:
+            main()
+    except (ValueError, OSError, KeyError, ProxyError) as exc:
+        sys.exit(f"codex-agent: {exc}")
+    except KeyboardInterrupt:
+        pass

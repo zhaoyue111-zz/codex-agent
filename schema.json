@@ -1,0 +1,9 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["analysis", "jobs"],
+  "properties": {
+    "analysis": {"type": "string"},
+    "jobs": {"type": "array", "items": {"type": "string"}}
+  }
+}

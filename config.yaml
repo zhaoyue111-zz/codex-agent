@@ -1,0 +1,40 @@
+project: ../my-project
+codex: codex
+conda: conda
+conda_env: ''
+gpus: [0, 1]
+metric: Dice
+mode: max
+target: 0.9
+patience: 8
+max_rounds: 5
+max_searches: 8
+max_repairs: 2
+max_retries: 3
+model_seconds: 1800
+session_rollover_rounds: 3
+quota_seconds: 18000
+quota_grace_seconds: 300
+quota_retry_seconds: 600
+quota_max_delay_seconds: 1800
+exclude: [data, datasets, checkpoints, outputs, wandb, .env, '*.pt', '*.ckpt']
+
+proxy:
+  enabled: true
+  url: http://127.0.0.1:7890
+  start: []
+  stop: []
+  status: []
+  exclusive_shutdown: false
+  startup_timeout: 20
+  probe_url: https://chatgpt.com/
+  probe_timeout: 8
+  attempts: 3
+  backoff: 2
+  retry_seconds: 60
+  retry_cap: 3600
+
+offline:
+  weights: []
+  datasets: []
+  modules: []
