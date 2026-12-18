@@ -168,6 +168,26 @@ python3 staged_guard.py
 `staged_guard.py` 检查暂存文件列表、blob 大小、权重/数组/压缩文件后缀以及禁止的运行目录。
 它不自动暂存或提交文件。
 
+## 推送到 GitHub
+
+仓库 remote 已配置为 `https://github.com/zhaoyue111-zz/codex-agent.git`，本地分支为
+`main`。本机目前登录的 GitHub 账号是 `INBOARDBOT`，它对目标仓库没有写权限，直接推送会
+收到 HTTP 403。不要把密码或 token 粘贴到聊天、命令行参数或仓库文件中。
+
+使用有仓库写权限的 GitHub 账号在本机完成浏览器登录，然后推送：
+
+```bash
+cd /home/ubuntu/zy/codex-agent
+gh auth login --hostname github.com --git-protocol https --web
+gh auth setup-git --hostname github.com
+git status --short
+git push -u origin main
+```
+
+登录后先看 `gh auth status`，确认当前账号有 `zhaoyue111-zz/codex-agent` 的写权限。
+如果要继续使用 `INBOARDBOT`，仓库所有者需要先在 GitHub 仓库设置中把它加入并授予写权限。
+不要用 `--force` 覆盖远端分支。若远端已经有提交，先 fetch 并检查两边历史，再决定如何合并。
+
 ## 历史兼容
 
 历史运行状态根目录是 `runtime-state`。CUE-SFDA 工程的 9 GB `codex-lab` 运行目录已
