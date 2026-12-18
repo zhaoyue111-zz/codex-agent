@@ -1,6 +1,8 @@
 {
   "task_type": "research",
   "project": "/home/ubuntu/zy/example-project",
+  "project_slug": "example-project",
+  "task_slug": "cross-instance-reference",
   "codex": "codex", "conda": "conda", "conda_env": "",
   "gpus": [0], "metric": "score", "mode": "max", "target": 1,
   "patience": 8, "max_rounds": 3, "max_searches": 6, "max_repairs": 2,
@@ -9,5 +11,23 @@
   "quota_retry_seconds": 600, "quota_max_delay_seconds": 1800,
   "exclude": ["data", "weights", "results", "reference_library"],
   "min_free_gib": 10, "stages": ["train", "evaluate"],
-  "experiment_matrix": ["K0_A_seed42", "K1_AB_seed42"]
+  "experiment_matrix": ["K0_A_seed42", "K1_AB_seed42"],
+  "snapshot_include": [
+    {"path": "configs/training-template.conf", "max_bytes": 65536}
+  ],
+  "proxy": {
+    "enabled": true,
+    "mode": "managed",
+    "url": "http://127.0.0.1:7890",
+    "close_after_codex": true,
+    "restart_for_next_codex": true,
+    "builtin_control": true,
+    "startup_timeout": 20,
+    "probe_url": "https://chatgpt.com/",
+    "probe_timeout": 8,
+    "attempts": 3,
+    "backoff": 2,
+    "retry_seconds": 60,
+    "retry_cap": 3600
+  }
 }

@@ -39,3 +39,17 @@
 - 模型权重恢复格式由训练入口负责；Agent 不自动尝试加载未知权重。
 - 导出自由文本/图像的隐私审核需要适配器与人工复核；没有声称通用内容隐私识别已解决。
 - 历史 JSON 中绝对路径保留作为历史证据，恢复旧运行前需迁移映射；本次未批量改写历史记录。
+
+## 2026-12-18 生命周期与科研流程复审
+
+本轮重新沿 `agent.background → lab.run/schedule → worker → model/experiment → ProxyManager.acquire/recover` 调用链检查。代理租约释放顺序存在一个真实竞争：旧实现先在 shared flock 仍持有时尝试升级为 exclusive，最后一个租约可能无法关闭代理。现已先关闭租约 fd，再争取最后使用者锁；另以 PID/start-time/exe 与监听 socket inode 建立 owner 身份，并在恢复时清除进程已退出的租约记录。
+
+FlClash 控制器现区分 `stop`（暂停）和 `quit`（退出）。managed 可以登记并接管手动实例；shared 保留人工实例；dedicated 拒绝未知端口占用。退出前确认 GUI PID 身份未变化，退出后检查 GUI、FlClashCore、代理端口和 Agent systemd user service。默认配置使用 Agent 专用控制器。由于本机 FlClash 与当前代理可能由用户使用，本次不执行真实 quit；真实退出行为尚未被本机验证，stub 生命周期通过测试覆盖。
+
+Codex 的 worker 收到 SIGTERM/SIGINT 会走异常释放路径；模型调用与训练子进程放入独立进程组，异常时先 TERM 后 KILL 并等待。scheduler 启动时调用恢复对账；正常训练/评估路径未获得代理租约。测试用代理日志顺序核验模型阶段开启、模型阶段退出、训练/评估期间无模型调用、后续模型阶段重新启动。
+
+本轮增加 `storage.py` 清单和保守 GC，默认 `storage gc` 只输出；显式 `--execute` 才回收。GC 只接受安全路径下、owners 为空、archive hash 正确且标记可重建的代码快照。checkpoint、runs、artifacts、缓存及 Agent 记录只统计、不删除。明确资源通过 `snapshot_include` 校验路径、符号链接、拒绝目录和文件类型及最大字节数。
+
+实验目录现为 project/task/experiment/attempt 四段可读路径；注册表保留内部 project path hash、代码 revision、identity hash相关的完整配置比较、attempt 时间和运行时长。compare 对齐共同 step，不使用不同最终 iteration 判胜负。分析层发现共同初始化峰值、共享事实异常，分割插件只将 train/validation 统计用于分析，test split 不进入决策。
+
+剩余限制：active TCP 状态只能提示代理忙，无法对所有客户端作可靠归属；保守用户策略由显式 managed 授权决定。FlClash GUI 是否部署、菜单语言和 systemd user session 在目标机器仍需要真实运行验证；目前执行只读 inspect。训练入口若未持续更新 progress.json 或 analysis.json，运行中的精确 iteration 不可展示。自由文本/图像的完整隐私识别无法由规则保证，存在敏感字段或本地路径时 exporter 拒绝，图和文本仍要求显式聚合声明。

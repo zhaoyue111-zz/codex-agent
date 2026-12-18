@@ -15,12 +15,14 @@ class NotificationTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         import paths
-        for key, value in (("STATE", self.root/"codex-lab-state"), ("CONFIG",self.root/"codex-lab-config")):
-            item=patch.object(paths,key,value); item.start(); self.addCleanup(item.stop)
+        for key, value in (("STATE", self.root/"runtime-state"), ("CONFIG",self.root/"private-config")):
+            item = patch.object(paths, key, value)
+            item.start()
+            self.addCleanup(item.stop)
         env = patch.dict(os.environ, HOME=str(self.root))
         env.start()
         self.addCleanup(env.stop)
-        address = self.root / "codex-lab-config/mail-to"
+        address = self.root / "private-config/mail-to"
         address.parent.mkdir(parents=True)
         address.write_text("lab@example.invalid")
         self.config = {
@@ -87,7 +89,11 @@ class NotificationTest(unittest.TestCase):
         with patch.object(
             desktop, "desktop", return_value=(":1.2", 123456789)
         ), patch.object(desktop, "managed", return_value=True), patch.object(
-            desktop, "owns_listener", return_value=True
+            desktop, "identity", side_effect=[{"pid": 123456789}, {"pid": 123456789}, None]
+        ), patch.object(desktop, "core_identities", return_value=[]), patch.object(
+            desktop, "owns_listener", side_effect=[True, False]
+        ), patch.object(desktop, "all_core_identities", return_value=[]), patch.object(
+            desktop, "port_open", return_value=False
         ), patch.object(
             desktop, "menu", return_value=(None, {"退出": 17})
         ), patch.object(
@@ -106,3 +112,19 @@ class NotificationTest(unittest.TestCase):
         ) as run:
             self.assertEqual(desktop.main("start"), 0)
             self.assertIn(str(desktop.APP), run.call_args.args[0])
+
+    def test_dedicated_start_refuses_manual_gui(self):
+        with patch.object(desktop, "desktop", return_value=(":1.5", 4321)), patch.object(
+            desktop.subprocess, "run"
+        ) as run:
+            self.assertEqual(desktop.main("start-dedicated"), 7)
+            run.assert_not_called()
+
+    def test_dedicated_start_launches_one_agent_service(self):
+        with patch.object(desktop, "desktop", side_effect=[None, (":1.6", 5432)]), patch.object(
+            desktop, "port_open", return_value=False
+        ), patch.object(desktop, "output", return_value="inactive"), patch.object(
+            desktop, "owns_listener", return_value=True
+        ), patch.object(desktop.subprocess, "run") as run:
+            self.assertEqual(desktop.main("start-dedicated"), 0)
+            self.assertEqual(run.call_count, 1)

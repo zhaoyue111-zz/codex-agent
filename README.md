@@ -46,6 +46,12 @@ codex-agent logs
 codex-agent stop
 codex-agent resume
 codex-agent list
+codex-agent experiments
+codex-agent experiments show K3_R5_ABC_seed42
+codex-agent experiments compare K0_A_seed42 K3_R5_ABC_seed42
+codex-agent storage status
+codex-agent storage inspect
+codex-agent storage gc --dry-run
 ```
 
 `start` 会冻结 task.md 和项目规则，并在派发实验时生成内容寻址的只读源码版本。
@@ -61,7 +67,19 @@ codex-agent list
   "mode": "max",
   "max_rounds": 3,
   "max_searches": 6,
-  "experiment_matrix": ["K0_A_seed42", "K1_AB_seed42"]
+  "project_slug": "cue-sfda",
+  "task_slug": "cross-instance-reference",
+  "experiment_matrix": ["K0_A_seed42", "K1_AB_seed42"],
+  "snapshot_include": [
+    {"path": "configs/template.conf", "max_bytes": 65536}
+  ],
+  "proxy": {
+    "enabled": true,
+    "mode": "managed",
+    "url": "http://127.0.0.1:7890",
+    "close_after_codex": true,
+    "restart_for_next_codex": true
+  }
 }
 ```
 
@@ -83,6 +101,9 @@ min_free_gib: 10
 stages: [train, evaluate]
 require_checkpoint: true
 snapshot_exclude: [generated, local_secrets]
+snapshot_include:
+  - path: configs/template.conf
+    max_bytes: 65536
 ```
 
 ## 实验规范
@@ -102,12 +123,12 @@ snapshot_exclude: [generated, local_secrets]
 }
 ```
 
-科研目录名为 `K3_R5_ABC_seed42`。相同 identity 失败后重试写入新的
-`attempt-N`；方法、参数、代码或来源变化必须使用新 variant。
+科研目录名为 `project_slug/task_slug/K3_R5_ABC_seed42/attempt-N`。相同 identity
+失败后重试写入新的 attempt；方法、参数、代码或来源变化不得静默覆盖成功记录。
 
 训练/评估入口运行于只读代码版本。环境变量：
 
-- `LAB_DIR`：当前 `runs/<experiment_id>/attempt-N` 输出目录。
+- `LAB_DIR`：当前 `runs/<project_slug>/<task_slug>/<experiment_id>/attempt-N` 输出目录。
 - `LAB_STATE_DIR`：仅供 Agent 内部恢复定位。
 - `LAB_CODE_REVISION`：内容寻址代码版本。
 - `LAB_METRIC`、`LAB_MODE`：任务定义的指标与方向。
@@ -145,6 +166,15 @@ scheduler state 不进入科研发布目录。
 源码版本默认保留。只有无引用、明确可重建且独立归档 hash 验证通过的版本才允许回收。
 共享缓存按 checkpoint、数据划分、方法配置和文件内容 hash 绑定；释放引用不会删除缓存。
 
+storage 命令只统计和列清单。即使调用 `storage gc` 也默认不删除；只有逐项检查后显式加
+`--execute` 才回收可重建且无活跃引用的源码版本。实验结果、权重、缓存和用户项目历史内容
+不属于该回收范围。
+
+代理默认使用 `managed`：已启动的 FlClash 会被登记为本次授权管理实例，Codex 完全退出且
+最后一个 Agent 租约释放后执行正常退出；下一个 Codex 阶段自动启动。`shared` 保留手动实例，
+`dedicated` 拒绝接管不属于 Agent 的端口监听。FlClash `stop` 暂停代理，`quit` 退出程序。
+本机真实退出验证需先确认当前代理没有用户用途；模拟生命周期测试不等同于真实 FlClash 验证。
+
 训练和评估使用离线环境变量并清除代理变量。严格网络隔离仍需外部容器或系统策略。
 只读文件权限和启动 hash 用于防误写，不构成针对恶意同 UID 进程的安全沙箱。
 
@@ -159,9 +189,9 @@ Research 模式允许在原授权和预算内安排少量补充诊断，默认�
 本次只运行模拟任务：
 
 ```bash
-python3 -m unittest discover -v
+python3 -m pytest -q
 python3 -m py_compile *.py
-ruff check research.py measure_snapshots.py staged_guard.py test_research.py lab.py paths.py
+ruff check agent.py lab.py research.py proxy_manager.py flclash_control.py offline.py storage.py analysis_engine.py analyzers test_*.py
 python3 staged_guard.py
 ```
 

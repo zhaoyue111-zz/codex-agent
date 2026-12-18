@@ -1,3 +1,11 @@
+"""Lease based lifecycle management for the local Codex proxy.
+
+The process that started a proxy and the authority to stop it are deliberately
+separate concepts.  ``managed`` mode is an explicit grant to adopt a manually
+started instance; ``shared`` never adopts it, while ``dedicated`` refuses an
+unowned listener.
+"""
+
 import paths
 import fcntl
 import hashlib
@@ -6,9 +14,11 @@ import json
 import math
 import os
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import time
 from urllib.parse import urlsplit
 
@@ -36,8 +46,19 @@ def validate(config):
         raise ValueError("proxy.enabled must be a boolean")
     if not config.get("enabled"):
         return
-    if not isinstance(config.get("exclusive_shutdown", False), bool):
-        raise ValueError("proxy.exclusive_shutdown must be a boolean")
+    mode = config.get("mode")
+    if mode is None:
+        legacy = config.get("exclusive_shutdown", False)
+        if not isinstance(legacy, bool):
+            raise ValueError("proxy.exclusive_shutdown must be a boolean")
+        mode = "managed" if legacy else "shared"
+    if mode not in ("shared", "managed", "dedicated"):
+        raise ValueError("proxy.mode must be shared, managed or dedicated")
+    for key in ("close_after_codex", "restart_for_next_codex"):
+        if key in config and not isinstance(config[key], bool):
+            raise ValueError(f"proxy.{key} must be a boolean")
+    if "builtin_control" in config and not isinstance(config["builtin_control"], bool):
+        raise ValueError("proxy.builtin_control must be a boolean")
     address = urlsplit(config["url"])
     if (
         address.scheme != "http"
@@ -75,13 +96,14 @@ def validate(config):
             raise ValueError(key)
     if type(config["attempts"]) is not int or config["attempts"] > 10:
         raise ValueError("attempts must be 1..10")
+    configured = bool(config.get("start"))
     for key in ("start", "stop", "status"):
-        command = config[key]
+        command = config.get(key, [])
         if not isinstance(command, list) or not all(
             isinstance(arg, str) and arg for arg in command
         ):
             raise ValueError("proxy commands must be argv arrays")
-        if bool(command) != bool(config["start"]):
+        if bool(command) != configured:
             raise ValueError("configure start, stop and status together")
 
 
@@ -92,6 +114,21 @@ def locked(path):
         yield
 
 
+def _proc_identity(pid):
+    """Return PID-reuse-resistant process identity, or None if it disappeared."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        # comm may contain spaces and parentheses; fields after the final ')' start at 3.
+        fields = stat.rsplit(")", 1)[1].split()
+        return {
+            "pid": int(pid),
+            "start_time": fields[19],
+            "exe": str(Path(f"/proc/{pid}/exe").resolve()),
+        }
+    except (OSError, IndexError, ValueError):
+        return None
+
+
 class ProxyManager:
     def __init__(self, config):
         validate(config)
@@ -99,27 +136,168 @@ class ProxyManager:
         self.enabled = config.get("enabled", False)
         if not self.enabled:
             return
+        self.mode = config.get("mode")
+        if self.mode is None:
+            self.mode = "managed" if config.get("exclusive_shutdown") else "shared"
+        self.close_after = config.get("close_after_codex", True)
+        self.restart = config.get("restart_for_next_codex", True)
+        # Kept for old callers; managed and dedicated both have lifecycle authority.
+        self.exclusive = self.mode in ("managed", "dedicated")
         self.port = urlsplit(config["url"]).port
-        directory = paths.STATE / "proxy" / str(self.port)
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.mutex = directory / "lock"
-        self.leases = directory / "leases"
-        self.owner = directory / "owner.json"
-        self.hold = directory / "keep-on"
-        self.exclusive = config.get("exclusive_shutdown", False)
-        controls = [config[key] for key in ("start", "stop", "status")]
+        self.builtin_control = False
+        if not any(config.get(key) for key in ("start", "stop", "status")) and config.get("builtin_control", True):
+            controller = str(Path(__file__).resolve().with_name("flclash_control.py"))
+            self.builtin_control = True
+            self.config = dict(config)
+            self.config.update({
+                "start": [sys.executable, "-I", controller, "start-dedicated" if self.mode == "dedicated" else "start", str(self.port)],
+                "stop": [sys.executable, "-I", controller, "quit", str(self.port)],
+                "status": [sys.executable, "-I", controller, "status", str(self.port)],
+                "inspect": [sys.executable, "-I", controller, "inspect", str(self.port)],
+            })
+        self.directory = paths.STATE / "proxy" / str(self.port)
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.mutex = self.directory / "lock"
+        self.leases = self.directory / "leases"
+        self.lease_directory = self.directory / "active-leases"
+        self.lease_directory.mkdir(exist_ok=True)
+        self.owner = self.directory / "owner.json"
+        self.hold = self.directory / "keep-on"
+        self.events = self.directory / "events.jsonl"
+        controls = [self.config[key] for key in ("start", "stop", "status")]
         self.signature = hashlib.sha256(
-            json.dumps([controls, self.exclusive]).encode()
+            json.dumps([controls, self.mode], sort_keys=True).encode()
         ).hexdigest()
 
-    def claim(self, identity):
-        temp = self.owner.with_suffix(".tmp")
-        temp.write_text(json.dumps({"signature": self.signature, "listener": identity}))
+    def verify_flclash_listener(self, identity):
+        if not self.builtin_control:
+            return
+        try:
+            result = subprocess.run(
+                self.config["inspect"], stdin=subprocess.DEVNULL,
+                capture_output=True, text=True,
+                timeout=self.config["startup_timeout"], env=clean_env(),
+            )
+            details = json.loads(result.stdout) if result.returncode == 0 else {}
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            raise ProxyError(f"cannot verify FlClash listener ownership: {exc}") from exc
+        process = identity.get("process") if identity else None
+        if not details.get("owns_listener") or not process or not any(
+            core == process for core in details.get("cores", [])
+        ):
+            raise ProxyError("configured proxy port is not owned by the inspected FlClashCore")
+
+    def log(self, action, outcome, **detail):
+        event = {
+            "time": datetime.now(timezone.utc).isoformat(),
+            "pid": os.getpid(),
+            "action": action,
+            "outcome": outcome,
+            "mode": self.mode,
+            **detail,
+        }
+        with self.events.open("a") as stream:
+            stream.write(json.dumps(event, sort_keys=True) + "\n")
+
+    def _socket_rows(self):
+        address = f"0100007F:{self.port:04X}"
+        try:
+            rows = [
+                line.split()
+                for line in Path("/proc/net/tcp").read_text().splitlines()[1:]
+            ]
+        except OSError:
+            return [], False
+        listeners = [row[9] for row in rows if row[1] == address and row[3] == "0A"]
+        busy = any(
+            row[1] == address and row[3] not in ("0A", "06", "07") for row in rows
+        )
+        return listeners, busy
+
+    def _socket_process(self, inode):
+        target = f"socket:[{inode}]"
+        matches = []
+        for proc in Path("/proc").glob("[0-9]*"):
+            try:
+                for fd in (proc / "fd").iterdir():
+                    try:
+                        if os.readlink(fd) == target:
+                            matches.append(int(proc.name))
+                            break
+                    except OSError:
+                        continue
+            except (OSError, ValueError):
+                continue
+        identities = [item for pid in matches if (item := _proc_identity(pid))]
+        return identities[0] if len(identities) == 1 else None
+
+    def identity(self):
+        listeners, busy = self._socket_rows()
+        if len(listeners) != 1:
+            return None, busy
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        process = self._socket_process(listeners[0])
+        identity = {"boot_id": boot, "socket_inode": listeners[0], "process": process}
+        return identity, busy
+
+    @staticmethod
+    def same_identity(left, right):
+        if not left or not right:
+            return False
+        if left.get("boot_id") != right.get("boot_id"):
+            return False
+        lp, rp = left.get("process"), right.get("process")
+        if lp and rp:
+            return lp == rp
+        return left.get("socket_inode") == right.get("socket_inode")
+
+    def claim(self, identity, started_by_agent):
+        record = {
+            "signature": self.signature,
+            "listener": identity,
+            "mode": self.mode,
+            "started_by_agent": bool(started_by_agent),
+            "lifecycle_authorized": self.mode in ("managed", "dedicated"),
+            "claimed_at": time.time(),
+        }
+        temp = self.owner.with_suffix(f".{os.getpid()}.tmp")
+        temp.write_text(json.dumps(record, sort_keys=True))
         temp.replace(self.owner)
+        self.log("claim", "ok", started_by_agent=bool(started_by_agent), identity=identity)
+
+    def _record(self):
+        try:
+            value = json.loads(self.owner.read_text())
+            return value if isinstance(value, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def _live_lease_records(self):
+        """Remove crash-stale lease records and return live users.
+
+        The flock is the synchronization primitive; PID/start-time records make
+        ownership observable and defend against platforms/filesystems with
+        surprising flock conversion behaviour.
+        """
+        live = []
+        for path in self.lease_directory.glob("*.json"):
+            try:
+                record = json.loads(path.read_text())
+                process = record["process"]
+            except (OSError, ValueError, KeyError, TypeError):
+                path.unlink(missing_ok=True)
+                continue
+            if _proc_identity(process.get("pid")) != process:
+                path.unlink(missing_ok=True)
+                self.log("lease_recovery", "removed_stale", lease=path.name)
+            else:
+                live.append(record)
+        return live
 
     def control(self, action, timeout=None):
         env = clean_env()
         env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        self.log("control", "begin", command=action)
         try:
             result = subprocess.run(
                 self.config[action],
@@ -130,11 +308,15 @@ class ProxyManager:
                 timeout=timeout or self.config["startup_timeout"],
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
+            self.log("control", "error", command=action, error=str(exc))
             raise ProxyError(f"proxy {action} failed: {exc}") from exc
         if result.returncode == 0:
+            self.log("control", "ok", command=action)
             return True
         if action == "status" and result.returncode == 3:
+            self.log("control", "inactive", command=action)
             return False
+        self.log("control", "error", command=action, returncode=result.returncode)
         raise ProxyError(f"proxy {action} exit {result.returncode}")
 
     def listening(self):
@@ -146,36 +328,30 @@ class ProxyManager:
         except OSError as exc:
             raise NetworkError(str(exc)) from exc
 
-    def identity(self):
-        address = f"0100007F:{self.port:04X}"
-        rows = [
-            line.split() for line in Path("/proc/net/tcp").read_text().splitlines()[1:]
-        ]
-        sockets = [row[9] for row in rows if row[1] == address and row[3] == "0A"]
-        busy = any(
-            row[1] == address and row[3] not in ("0A", "06", "07") for row in rows
-        )
-        if len(sockets) != 1:
-            return None, busy
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        return f"{boot}:{sockets[0]}", busy
-
     def start(self):
         if self.listening():
-            if self.exclusive and not self.hold.exists():
-                identity, _ = self.identity()
-                if not identity:
-                    raise ProxyError("cannot identify dedicated IPv4 listener")
-                self.claim(identity)
+            identity, _ = self.identity()
+            if not identity or not identity.get("process"):
+                raise ProxyError("cannot establish listener PID/start-time/path identity")
+            if self.mode in ("managed", "dedicated"):
+                self.verify_flclash_listener(identity)
+            record = self._record()
+            if self.mode == "dedicated" and not (
+                record and self.same_identity(record.get("listener"), identity)
+            ):
+                raise ProxyError("dedicated proxy port is occupied by an unowned instance")
+            if self.mode == "managed":
+                self.claim(identity, False)
+            self.log("start", "already_running", identity=identity)
             return
+        if not self.restart and (self.directory / "last-shutdown.json").exists():
+            raise ProxyError("proxy.restart_for_next_codex is false; manually start FlClash or enable automatic restart")
         if not self.config["start"]:
             raise ProxyError(
-                "代理未监听；请手动启动或在 config.yaml 设置独立代理的 start/stop/status"
+                "代理未监听；请手动启动或设置 proxy.start/stop/status"
             )
         if self.control("status"):
-            raise ProxyError(
-                "service already active but port unavailable; refusing to restart"
-            )
+            raise ProxyError("proxy reports active but configured port is unavailable")
         deadline = time.monotonic() + self.config["startup_timeout"]
         self.control("start")
         while time.monotonic() < deadline:
@@ -183,75 +359,103 @@ class ProxyManager:
                 "status", max(0.01, deadline - time.monotonic())
             ):
                 identity, _ = self.identity()
-                if not identity:
-                    raise ProxyError(
-                        "cannot identify dedicated IPv4 listener; inspect manually"
-                    )
-                self.claim(identity)
+                if not identity or not identity.get("process"):
+                    raise ProxyError("cannot establish started proxy identity")
+                self.claim(identity, True)
+                self.log("start", "ok", identity=identity)
                 return
             time.sleep(0.15)
+        self.log("start", "timeout")
         raise NetworkError("proxy startup timed out; verify service manually")
 
     def check(self):
         target = urlsplit(self.config["probe_url"])
+        error = "not attempted"
         for attempt in range(self.config["attempts"]):
             if attempt:
                 time.sleep(self.config["backoff"] * 2 ** (attempt - 1))
             secure = target.scheme == "https"
-            client = (
-                http.client.HTTPSConnection if secure else http.client.HTTPConnection
-            )
-            connection = client(
-                "127.0.0.1", self.port, timeout=self.config["probe_timeout"]
-            )
+            client = http.client.HTTPSConnection if secure else http.client.HTTPConnection
+            connection = client("127.0.0.1", self.port, timeout=self.config["probe_timeout"])
             try:
                 path = self.config["probe_url"]
                 if secure:
                     connection.set_tunnel(target.hostname, target.port or 443)
-                    path = (target.path or "/") + (
-                        "?" + target.query if target.query else ""
-                    )
+                    path = (target.path or "/") + ("?" + target.query if target.query else "")
                 connection.request("HEAD", path, headers={"Connection": "close"})
                 response = connection.getresponse()
                 if 200 <= response.status < 400 or response.status in (401, 405):
+                    self.log("probe", "ok", status=response.status)
                     return
                 error = f"HTTP {response.status}"
             except (OSError, http.client.HTTPException) as exc:
                 error = str(exc)
             finally:
                 connection.close()
+        self.log("probe", "error", error=error)
         raise NetworkError(f"proxy probe failed: {error}")
 
     def recover(self):
         if not self.enabled or not self.config["stop"]:
-            return
+            return False
         with locked(self.mutex), self.leases.open("a") as users:
             try:
                 fcntl.flock(users, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                return
-            if self.hold.exists():
-                return
-            if not self.owner.exists():
-                return
-            record = json.loads(self.owner.read_text())
-            if record["signature"] != self.signature:
-                return
+                self.log("release", "leased")
+                return False
+            active = self._live_lease_records()
+            if active:
+                self.log("release", "leased", active=len(active))
+                return False
+            if self.hold.exists() or not self.close_after:
+                self.log("release", "kept_open")
+                return False
+            record = self._record()
+            if not record:
+                return False
             identity, busy = self.identity()
-            if record["listener"] != identity:
-                self.owner.unlink()
-                return
-            if busy and not self.exclusive:
-                return
-            if self.control("status") and (
-                self.exclusive or self.identity() == (identity, False)
-            ):
+            if not self.same_identity(record.get("listener"), identity):
+                self.owner.unlink(missing_ok=True)
+                self.log("release", "identity_changed", current=identity)
+                return False
+            authorized = record.get("lifecycle_authorized", False)
+            if self.mode == "shared":
+                authorized = bool(record.get("started_by_agent"))
+            if not authorized or record.get("signature") != self.signature:
+                self.log("release", "not_authorized", busy=busy)
+                return False
+            # Identity is checked again immediately before the state-changing call.
+            latest, _ = self.identity()
+            if not self.same_identity(record["listener"], latest):
+                self.owner.unlink(missing_ok=True)
+                self.log("release", "identity_changed_before_stop", current=latest)
+                return False
+            if self.control("status"):
+                self.log(
+                    "shutdown_policy",
+                    "managed_takeover",
+                    active_tcp_connections=busy,
+                    external_client_identity="not_reliably_attributable",
+                )
                 self.control("stop")
-                if self.identity()[0] == identity:
-                    raise ProxyError(
-                        "proxy stop returned but original listener remains"
-                    )
-                self.owner.unlink()
+            deadline = time.monotonic() + self.config["startup_timeout"]
+            while time.monotonic() < deadline:
+                current, _ = self.identity()
+                process = record["listener"].get("process")
+                process_alive = bool(process and _proc_identity(process["pid"]) == process)
+                if not self.listening() and not process_alive and not self.control("status"):
+                    self.owner.unlink(missing_ok=True)
+                    (self.directory / "last-shutdown.json").write_text(json.dumps({"time": time.time(), "identity": record["listener"]}))
+                    self.log("release", "stopped", identity=record["listener"])
+                    return True
+                if current and not self.same_identity(record["listener"], current):
+                    self.owner.unlink(missing_ok=True)
+                    self.log("release", "replacement_detected", current=current)
+                    return False
+                time.sleep(0.1)
+            self.log("release", "incomplete", identity=record["listener"])
+            raise ProxyError("proxy quit returned but process, core, port or service remains")
 
     @contextmanager
     def acquire(self):
@@ -261,12 +465,40 @@ class ProxyManager:
         env = clean_env()
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
             env[key] = self.config["url"]
+        lease = self.leases.open("a")
+        token = self.lease_directory / f"{os.getpid()}-{time.time_ns()}.json"
         try:
-            with self.leases.open("a") as lease:
-                with locked(self.mutex):
-                    fcntl.flock(lease, fcntl.LOCK_SH)
-                    self.start()
-                self.check()
-                yield env, (lease.fileno(),)
+            with locked(self.mutex):
+                fcntl.flock(lease, fcntl.LOCK_SH)
+                write_record = {"process": _proc_identity(os.getpid()), "created": time.time()}
+                token.write_text(json.dumps(write_record, sort_keys=True))
+                self.start()
+            self.check()
+            self.log("lease", "acquired")
+            yield env, (lease.fileno(),)
         finally:
+            # Close our shared flock before trying to obtain the exclusive last-user lock.
+            try:
+                fcntl.flock(lease, fcntl.LOCK_UN)
+            finally:
+                lease.close()
+                token.unlink(missing_ok=True)
+            self.log("lease", "released")
             self.recover()
+
+    def status_snapshot(self):
+        if not self.enabled:
+            return {"enabled": False}
+        identity, busy = self.identity()
+        record = self._record()
+        return {
+            "enabled": True,
+            "mode": self.mode,
+            "listening": bool(identity),
+            "busy": busy,
+            "identity": identity,
+            "claimed": bool(record and self.same_identity(record.get("listener"), identity)),
+            "started_by_agent": bool(record and record.get("started_by_agent")),
+            "lifecycle_authorized": bool(record and record.get("lifecycle_authorized")),
+            "keep_on": self.hold.exists(),
+        }

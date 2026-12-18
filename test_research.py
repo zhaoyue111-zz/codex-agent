@@ -267,8 +267,11 @@ class ResearchTests(unittest.TestCase):
             results = lab.barrier(run, [folder], gate)
         self.assertNotIn("error", results[0], results[0])
         self.assertEqual(results[0]["research_review"]["post_initialization_peak"], 0.9)
-        exported = run / "artifacts/K0_A_seed42/attempt-1"
+        exported = run / "artifacts/project/research/K0_A_seed42/attempt-1"
         self.assertTrue((exported / "curve.json").exists())
+        exported_config = r.read(exported / "experiment_config.json")
+        self.assertEqual(exported_config["planned"]["method"], "K0")
+        self.assertEqual(exported_config["actual"]["method"], "K0")
         self.assertFalse((exported / "job.json").exists())
         self.assertFalse((run / "dispatch.json").exists())
 
@@ -300,7 +303,7 @@ class ResearchTests(unittest.TestCase):
         reg.finish(eid, n, {"error": "simulated"})
         out = self.root / "out"
         out.mkdir()
-        r.export(out, self.root / "artifacts" / eid / "attempt-1", self.spec, "rev")
+        r.export(out, self.root / "artifacts/project/research" / eid / "attempt-1", self.spec, "rev")
         (self.root / "evidence.md").write_text(
             "Failure evidence: no supported positive result."
         )
@@ -319,7 +322,10 @@ class ResearchTests(unittest.TestCase):
             "failure_report.md",
         ):
             (self.root / name).write_text(
-                "Negative result: experiment failed; mechanism remains inconclusive. See evidence.md."
+                "Negative result: this simulated experiment failed against the predefined "
+                "validation protocol. The mechanism remains inconclusive because the "
+                "available evidence file evidence.md contains no successful treatment "
+                "effect and does not isolate a causal pathway."
             )
         r.write(
             self.root / "public_artifacts.json",

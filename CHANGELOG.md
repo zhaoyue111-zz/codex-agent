@@ -21,3 +21,15 @@ Breaking changes: anonymous parameter-only jobs require migration; project_cwd n
 - Consolidate source, launcher, private configuration, runtime state and legacy Codex-Lab run archive under `zy/codex-agent`.
 - Keep the former CUE-SFDA Agent run path as a compatibility symlink to the ignored runtime archive.
 - Point the GitHub origin at `zhaoyue111-zz/codex-agent`; first push requires repository write access for the authenticated account.
+
+## 2026-12-18 Proxy lifecycle and research audit
+
+- Add `managed`, `shared`, and `dedicated` FlClash lifecycle modes, with identity checks, persistent lease records, structured JSONL lifecycle logs, last-user shutdown and startup recovery.
+- Keep `stop` as pause and use `quit` for application exit; verify FlClash GUI, core, listening port and Agent user service before declaring shutdown complete.
+- Drain Codex process groups before releasing the proxy and before scheduling training; handle normal worker termination signals and reconcile stale leases at scheduler startup.
+- Add explicit `snapshot_include` resources with project boundary, symlink, blocked data/checkpoint type and byte-limit checks.
+- Add storage inventory and dry-run-first GC; no user results, weights, caches or non-rebuildable revisions are removed.
+- Add visible project/task/experiment/attempt hierarchy, attempt timing, experiment list/show/compare, common-step fairness checks and deterministic cross-experiment anomaly analysis.
+- Add the optional segmentation analyzer and simulated K0/K1/K3/K5 coverage, with test-split exclusion from adaptive analysis.
+- Harden report/export checks for placeholder reports, local paths, possible subject identifiers, symlink escapes and oversized artifacts.
+- Retain `exclusive_shutdown` as a compatibility mapping; new deployments use `proxy.mode`.

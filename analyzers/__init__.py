@@ -1,0 +1,1 @@
+"""Optional domain analysis adapters."""

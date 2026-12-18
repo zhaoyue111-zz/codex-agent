@@ -13,6 +13,8 @@ import shutil
 import tempfile
 import time
 
+import analysis_engine
+
 MEMORY = (
     "hypotheses.json",
     "experiment_registry.json",
@@ -36,8 +38,10 @@ BLOCKED = {
     "__pycache__",
     "data",
     "datasets",
+    "dataset",
     "weights",
     "checkpoints",
+    "checkpoint",
     "outputs",
     "results",
     "cache",
@@ -65,6 +69,11 @@ CODE = {
     ".ts",
     ".lock",
 }
+RESOURCE_DENY_SUFFIXES = {".pt", ".pth", ".ckpt", ".safetensors", ".nii", ".dcm", ".h5", ".npy", ".npz"}
+SENSITIVE_EXPORT = re.compile(
+    r"(?:patient|subject|case)[_-]?(?:id|identifier)?\s*[:=,]\s*[A-Za-z0-9_-]+",
+    re.I,
+)
 
 
 def read(p, default=None):
@@ -95,6 +104,13 @@ def lock(root):
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def slug(value):
+    value = re.sub(r"[^a-z0-9]+", "-", str(value).lower()).strip("-")
+    if not value:
+        raise ValueError("empty project/task slug")
+    return value[:63]
 
 
 def filehash(p):
@@ -160,6 +176,39 @@ class Snapshots:
                     )
                 if p.stat().st_size > config.get("max_code_file_bytes", 2 * 1024**2):
                     raise ValueError("oversized code file: " + rel)
+                entries[rel] = [filehash(p), bool(p.stat().st_mode & 0o111)]
+        # Explicit project resources may extend the suffix allowlist, but never
+        # the trust boundary or the dataset/checkpoint exclusions.
+        for item in config.get("snapshot_include", []):
+            item = {"path": item} if isinstance(item, str) else item
+            rel_root = item["path"]
+            source_root = project / rel_root
+            candidate = source_root.resolve()
+            if (
+                Path(rel_root).is_absolute()
+                or not candidate.is_relative_to(project)
+                or ".." in Path(rel_root).parts
+                or any(part.lower() in BLOCKED for part in Path(rel_root).parts)
+                or source_root.is_symlink()
+            ):
+                raise ValueError("unsafe snapshot_include: " + rel_root)
+            sources = [candidate] if candidate.is_file() else [
+                p for p in candidate.rglob("*") if p.is_file()
+            ]
+            if not sources:
+                raise ValueError("snapshot_include missing or empty: " + rel_root)
+            maximum = item.get("max_bytes", config.get("max_code_file_bytes", 2 * 1024**2))
+            for p in sources:
+                rel = p.relative_to(project).as_posix()
+                if (
+                    p.is_symlink()
+                    or not p.resolve().is_relative_to(project)
+                    or any(part.lower() in BLOCKED for part in p.relative_to(project).parts)
+                    or p.suffix.lower() in RESOURCE_DENY_SUFFIXES
+                ):
+                    raise ValueError("unsafe snapshot resource: " + rel)
+                if p.stat().st_size > maximum:
+                    raise ValueError("snapshot resource exceeds its approved max_bytes: " + rel)
                 entries[rel] = [filehash(p), bool(p.stat().st_mode & 0o111)]
         revision = digest(entries)
         with lock(self.root):
@@ -227,9 +276,15 @@ class Snapshots:
         shutil.rmtree(path)
 
     def collect(self):
+        if self.root.is_symlink():
+            return []
         with lock(self.root):
-            db = read(self.root / "index.json", {})
+            index = self.root / "index.json"
+            if index.is_symlink():
+                return []
+            db = read(index, {})
             removed = []
+            boundary = self.root.resolve()
             for rev, value in list(db.items()):
                 archive = Path(value.get("archive", "/nonexistent"))
                 if value["owners"] or not value["rebuildable"] or not archive.is_file():
@@ -237,12 +292,17 @@ class Snapshots:
                 if filehash(archive) != value.get("archive_hash"):
                     continue
                 target = self.root / rev
-                if not re.fullmatch("[a-f0-9]{64}", rev) or target.is_symlink():
+                if (
+                    not re.fullmatch("[a-f0-9]{64}", rev)
+                    or target.is_symlink()
+                    or target.parent.resolve() != boundary
+                    or not target.is_dir()
+                ):
                     continue
                 self._remove(target)
                 del db[rev]
                 removed.append(rev)
-            write(self.root / "index.json", db)
+            write(index, db)
             return removed
 
 
@@ -268,6 +328,10 @@ class Registry:
         with lock(self.root):
             p = self.root / "experiment_registry.json"
             db = read(p, {})
+            config = read(self.root / "config.json", {})
+            project_slug = config.get("project_slug", "project")
+            task_slug = config.get("task_slug", "research")
+            project_id = digest(str(Path(config.get("project", ".")).resolve()))[:16]
             identity = dict(spec, code_revision=revision)
             if eid in db and db[eid]["identity"] != identity:
                 raise ValueError("experiment identity collision; use a new variant")
@@ -275,6 +339,9 @@ class Registry:
                 eid,
                 dict(
                     experiment_id=eid,
+                    project_slug=project_slug,
+                    project_id=project_id,
+                    task_slug=task_slug,
                     method=spec["method"],
                     hypothesis_id=spec["hypothesis_id"],
                     params=spec.get("params", {}),
@@ -285,9 +352,12 @@ class Registry:
                     cache_dependencies=spec.get("cache_dependencies", []),
                     attempts=[],
                     status="pending",
-                    result_directory=str(self.root / "artifacts" / eid),
+                    result_directory=str(
+                        self.root / "artifacts" / project_slug / task_slug / eid
+                    ),
                     metrics={},
                     identity=identity,
+                    identity_hash=digest(identity),
                 ),
             )
             for previous in row["attempts"]:
@@ -297,6 +367,7 @@ class Registry:
                 raise ValueError("experiment already active or successful")
             n = len(row["attempts"]) + 1
             row["attempts"].append({"attempt": n, "owner": owner, "status": "running"})
+            row["attempts"][-1]["started_at"] = time.time()
             row["status"] = "running"
             write(p, db)
         return eid, n
@@ -309,6 +380,10 @@ class Registry:
             a = row["attempts"][attempt - 1]
             a.update(
                 status="failed" if result.get("error") else "succeeded", result=result
+            )
+            a["finished_at"] = time.time()
+            a["duration_seconds"] = max(
+                0, a["finished_at"] - a.get("started_at", a["finished_at"])
             )
             row.update(status=a["status"], metrics=result.get("validation", {}))
             write(p, db)
@@ -396,6 +471,10 @@ def analyze(output, spec, metric, direction):
         "unexpected_gradient_reweighting",
         "foreground_expansion",
         "wrong_split",
+        "same_prediction_hash_across_methods",
+        "high_quality_branch_degraded",
+        "effective_supervision_unchanged",
+        "actual_optimizer_steps_below_budget",
     ):
         if diag.get(flag):
             facts.append(flag)
@@ -404,11 +483,22 @@ def analyze(output, spec, metric, direction):
         facts=facts,
         unresolved=questions,
         post_initialization_peak=post,
-        evidence=str(p),
+        evidence="analysis.json",
         causal_claims=[],
         hypothesis_status="unverified",
         data=data,
     )
+    result["summary"] = analysis_engine.summarize(data, spec, metric, direction)
+    adapter = spec.get("analyzer") or spec.get("domain_analyzer")
+    if adapter:
+        if adapter != "segmentation":
+            raise ValueError("unknown domain analyzer: " + adapter)
+        from analyzers.segmentation import analyze as segmentation_analyze
+
+        result["domain_analysis"] = segmentation_analyze(data)
+        for fact in result["domain_analysis"].get("facts", []):
+            if fact not in result["facts"]:
+                result["facts"].append(fact)
     write(output / "analysis_review.json", result)
     return result
 
@@ -450,6 +540,14 @@ def export(output, destination, spec, revision):
                 continue
         if src.is_symlink() or src.stat().st_size > 10 * 1024**2:
             raise ValueError("unsafe export: " + name)
+        if src.resolve().parent != output.resolve():
+            raise ValueError("export path escapes experiment output: " + name)
+        if src.suffix.lower() in (".json", ".csv", ".md", ".svg"):
+            text = src.read_text(errors="replace")
+            if SENSITIVE_EXPORT.search(text):
+                raise ValueError("possible undeclared subject identifier: " + name)
+            if re.search(r"/(?:home|mnt|scratch|tmp|data)/[^\s\"']+", text):
+                raise ValueError("sensitive or machine-local path in export: " + name)
         # Review contains raw sample diagnostics; export only an aggregate projection.
         if name == "analysis_review.json":
             value = read(src)
@@ -470,16 +568,38 @@ def export(output, destination, spec, revision):
         else:
             shutil.copyfile(src, destination / name)
         manifest[name] = filehash(destination / name)
-    write(destination / "experiment_config.json", spec)
+    def public(value, key=""):
+        if any(word in key.lower() for word in ("password", "token", "secret", "private")):
+            return "[REDACTED]"
+        if isinstance(value, dict):
+            return {k: public(v, k) for k, v in value.items()}
+        if isinstance(value, list):
+            return [public(v, key) for v in value]
+        if isinstance(value, str) and (value.startswith("/") or value.startswith("~")):
+            return {"redacted_path": True, "sha256": hashlib.sha256(value.encode()).hexdigest()}
+        return value
+
+    analysis = read(output / "analysis.json", {})
+    write(
+        destination / "experiment_config.json",
+        {"planned": public(spec), "actual": public(analysis.get("actual_config", {}))},
+    )
     write(destination / "code_revision.json", {"revision": revision})
-    checkpoints = read(output / "analysis.json", {}).get("checkpoints", {})
+    checkpoints = analysis.get("checkpoints", {})
+    checked_locations = {}
+    for name, value in checkpoints.items():
+        if not isinstance(value, dict) or "path" not in value or "sha256" not in value:
+            continue
+        checkpoint = Path(value["path"])
+        if not checkpoint.is_file() or checkpoint.is_symlink():
+            raise ValueError("checkpoint path missing or unsafe: " + name)
+        actual_hash = filehash(checkpoint)
+        if actual_hash != value["sha256"]:
+            raise ValueError("checkpoint hash mismatch: " + name)
+        checked_locations[name] = {"path": str(checkpoint.resolve()), "sha256": actual_hash}
     write(
         destination / "weight_locations.json",
-        {
-            k: {"path": v["path"], "sha256": v["sha256"]}
-            for k, v in checkpoints.items()
-            if isinstance(v, dict) and "path" in v and "sha256" in v
-        },
+        checked_locations,
     )
     for name in (
         "experiment_config.json",
@@ -527,7 +647,10 @@ def contract(root, config):
         "hypothesis_testing": "hypothesis_report.md",
     }
     for check, name in report_files.items():
-        if not (root / name).is_file() or not (root / name).read_text().strip():
+        content = (root / name).read_text() if (root / name).is_file() else ""
+        normalized = content.strip().lower()
+        words = re.findall(r"[\w-]+", normalized)
+        if len(content.strip()) < 100 or len(set(words)) < 8 or normalized in ("todo", "tbd", "n/a"):
             missing.append(check)
         if not (root / "artifacts" / "reports" / name).is_file():
             missing.append("export:" + check)
@@ -544,12 +667,7 @@ def contract(root, config):
     for row in db.values():
         for attempt in row["attempts"]:
             if attempt["status"] in ("succeeded", "failed"):
-                dest = (
-                    root
-                    / "artifacts"
-                    / row["experiment_id"]
-                    / f"attempt-{attempt['attempt']}"
-                )
+                dest = Path(row["result_directory"]) / f"attempt-{attempt['attempt']}"
                 if not (dest / "export_manifest.json").is_file():
                     missing.append("export:" + row["experiment_id"])
         if row["status"] == "running":
@@ -645,6 +763,17 @@ def report(root, config):
             "Shared anomalies: " + str(sorted(shared)),
             "Unequal final iterations do not establish method superiority.",
         ]
+        prediction_hashes = [
+            r.get("data", {}).get("diagnostics", {}).get("predictions_sha256")
+            for r in usable
+        ]
+        if prediction_hashes[0] and len(set(prediction_hashes)) == 1:
+            lines += [
+                "All compared methods report the same prediction hash: " + prediction_hashes[0],
+                "This is a shared-output observation; verify model selection and evaluation inputs before attributing method differences.",
+            ]
+        for anomaly in analysis_engine.shared_anomalies(usable):
+            lines += ["", "### Cross-experiment anomaly", json.dumps(anomaly, ensure_ascii=False)]
     if len(usable) > 1:
         checkpoint_hashes = [
             r["data"].get("checkpoints", {}).get("best", {}).get("sha256")
@@ -655,6 +784,16 @@ def report(root, config):
                 "All best checkpoint hashes are identical: " + checkpoint_hashes[0],
                 "Compare post-initialization peaks separately; identical best weights do not demonstrate training gains.",
             ]
+        registry_rows = list(db.values())
+        contrasts = analysis_engine.ablation_contrasts(registry_rows)
+        lines += ["", "## Ablation control checks", json.dumps(contrasts, ensure_ascii=False)]
+        if all(
+            row.get("initialization_hash")
+            and row.get("attempts")
+            and row["attempts"][-1].get("result", {}).get("research_review", {}).get("data", {}).get("checkpoints", {}).get("best", {}).get("sha256") == row.get("initialization_hash")
+            for row in registry_rows if row.get("status") == "succeeded"
+        ) and any(row.get("status") == "succeeded" for row in registry_rows):
+            lines += ["All successful experiments selected their initialization checkpoint as best; subsequent training produced no selected-model gain. Post-initialization peaks are reported separately above."]
     lines += [
         "",
         "## Hypothesis decisions",
@@ -761,6 +900,11 @@ def export_reports(root):
             and not p.is_symlink()
             and p.stat().st_size < 10 * 1024**2
         ):
+            content = p.read_text(errors="replace")
+            if SENSITIVE_EXPORT.search(content) or re.search(
+                r"/(?:home|mnt|scratch|tmp|data)/[^\s\"']+", content
+            ):
+                raise ValueError("unsafe research report export: " + name)
             shutil.copyfile(p, destination / name)
             manifest[name] = filehash(destination / name)
     write(destination / "export_manifest.json", manifest)

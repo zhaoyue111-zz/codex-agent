@@ -28,6 +28,7 @@ class ProxyTest(unittest.TestCase):
         )
         proxy = self.config["proxy"]
         proxy.update(
+            mode="managed",
             url="http://127.0.0.1:" + port,
             probe_url="http://127.0.0.1/check",
             attempts=2,
@@ -102,6 +103,19 @@ class ProxyTest(unittest.TestCase):
         self.cli("resume")
         self.assertEqual(self.timeline(), ["on", "probe", "model", "off"] * 2)
 
+    def test_scheduler_sigterm_releases_codex_lease(self):
+        (self.base / "fault").write_text("sleep")
+        process = self.cli("start", True)
+        try:
+            self.wait_for(lambda: (self.base / "sleeping").exists())
+            process.terminate()
+            process.wait(timeout=12)
+            self.assertEqual(self.timeline(), ["on", "probe", "model", "off"])
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
     def holder(self):
         source = """import json,sys,time,proxy_manager
 with proxy_manager.ProxyManager(json.loads(sys.argv[1])).acquire():
@@ -131,14 +145,43 @@ with proxy_manager.ProxyManager(json.loads(sys.argv[1])).acquire():
         self.assertEqual(self.timeline(), ["on", "probe", "probe", "off"])
 
     def test_preserve_manual(self):
+        self.config["proxy"]["mode"] = "shared"
+        self.manager = ProxyManager(self.config["proxy"])
         self.manager.control("start")
         self.wait_for(lambda: (self.base / "online").exists())
         with self.manager.acquire():
             self.assertFalse(self.manager.owner.exists())
         self.assertTrue((self.base / "online").exists())
 
+    def test_managed_adopts_manual_and_quits(self):
+        self.manager.control("start")
+        self.wait_for(lambda: (self.base / "online").exists())
+        with self.manager.acquire():
+            self.assertTrue(self.manager.owner.exists())
+        self.assertFalse((self.base / "online").exists())
+
+    def test_dedicated_refuses_unowned_listener(self):
+        self.manager.control("start")
+        self.wait_for(lambda: (self.base / "online").exists())
+        config = self.config["proxy"] | {"mode": "dedicated"}
+        with self.assertRaisesRegex(ProxyError, "unowned"):
+            with ProxyManager(config).acquire():
+                pass
+
+    def test_dedicated_starts_quits_and_restarts(self):
+        config = self.config["proxy"] | {"mode": "dedicated"}
+        manager = ProxyManager(config)
+        with manager.acquire():
+            self.assertTrue((self.base / "online").exists())
+        self.assertFalse((self.base / "online").exists())
+        with manager.acquire():
+            self.assertTrue((self.base / "online").exists())
+        self.assertFalse((self.base / "online").exists())
+        self.assertEqual(self.timeline().count("on"), 2)
+        self.assertEqual(self.timeline().count("off"), 2)
+
     def test_unknown_control(self):
-        config = self.config["proxy"] | dict(start=[], status=[], stop=[])
+        config = self.config["proxy"] | dict(start=[], status=[], stop=[], builtin_control=False)
         with self.assertRaises(ProxyError), ProxyManager(config).acquire():
             self.fail("must not invoke CLI")
 
@@ -184,5 +227,5 @@ with proxy_manager.ProxyManager(json.loads(sys.argv[1])).acquire():
         self.config["offline"]["weights"] = ["no-local-weights"]
         self.config["max_rounds"] = 1
         self.cli("start")
-        self.assertEqual(self.state()["history"][0][0]["error"], "program")
+        self.assertEqual(self.state()["history"][0][0]["error"], "checkpoint")
         self.assertNotIn("start0", self.timeline())

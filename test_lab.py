@@ -20,10 +20,12 @@ class LabTest(unittest.TestCase):
         self.base = Path(temp.name)
         self.root = self.base / "run"
         import paths
-        state_patch = patch.object(paths, "STATE", self.base / "codex-lab-state")
-        state_patch.start(); self.addCleanup(state_patch.stop)
+        state_patch = patch.object(paths, "STATE", self.base / "runtime-state")
+        state_patch.start()
+        self.addCleanup(state_patch.stop)
         env_patch = patch.dict(os.environ, CODEX_LAB_HOME=str(self.base))
-        env_patch.start(); self.addCleanup(env_patch.stop)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         paths.STATE.mkdir()
         project = self.base / "project"
         shutil.copytree(lab.HERE / "tests", project)
@@ -70,7 +72,7 @@ class LabTest(unittest.TestCase):
         )
         process.kill()
         process.wait()
-        with (self.base / "codex-lab-state/gate").open("a") as gate:
+        with (self.base / "runtime-state/gate").open("a") as gate:
             with self.assertRaises(BlockingIOError):
                 fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.cli("resume")
@@ -156,7 +158,7 @@ class LabTest(unittest.TestCase):
 
     def test_classification(self):
         self.assertEqual(lab.command_error("connection timed out"), "network")
-        self.assertEqual(lab.command_error("invalid data"), "program")
+        self.assertEqual(lab.command_error("invalid data"), "code_bug")
         self.assertAlmostEqual(
             lab.reset_time("unknown", 3600) - time.time(), 3600, delta=1
         )
@@ -188,7 +190,7 @@ class LabTest(unittest.TestCase):
 
     def test_cross_run_gate(self):
         (self.base / "fault").write_text("unauthorized")
-        with (self.base / "codex-lab-state/gate").open("a") as gate:
+        with (self.base / "runtime-state/gate").open("a") as gate:
             fcntl.flock(gate, fcntl.LOCK_SH)
             process = self.cli("start", True)
             self.wait_for(

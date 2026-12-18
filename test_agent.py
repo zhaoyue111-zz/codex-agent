@@ -16,7 +16,7 @@ class AgentTest(unittest.TestCase):
         self.home = Path(temp.name)
         self.project = self.home / "first project"
         self.other = self.home / "second"
-        self.store = self.home / "codex-lab-state/history-data/projects"
+        self.store = self.home / "runtime-state/history-data/projects"
         self.env = dict(HOME=str(self.home), CODEX_LAB_HOME=str(self.home), PATH=f"{self.home}/bin:/usr/bin:/bin")
         tools = self.home / "bin"
         tools.mkdir()
@@ -56,7 +56,7 @@ Path(args[args.index('-o')+1]).write_text(json.dumps(answer))
         (tools / "nvidia-smi").chmod(0o700)
         config = lab.read(lab.HERE / "config.json")
         config.update(codex=str(fake), gpus=[3])
-        path = self.home / "codex-lab-config/config.yaml"
+        path = self.home / "private-config/config.yaml"
         path.parent.mkdir(parents=True)
         lab.write(path, config)
         for project in (self.project, self.other):

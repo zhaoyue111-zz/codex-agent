@@ -27,11 +27,17 @@ min_free_gib: 1
 
 proxy:
   enabled: true
+  # managed explicitly authorizes Codex-Agent to adopt and quit a manually
+  # started FlClash after the last Agent lease. Use shared to preserve it.
+  mode: managed
   url: http://127.0.0.1:7890
+  # Empty command lists select the bundled, identity-checking FlClash controller.
+  builtin_control: true
   start: []
   stop: []
   status: []
-  exclusive_shutdown: false
+  close_after_codex: true
+  restart_for_next_codex: true
   startup_timeout: 20
   probe_url: https://chatgpt.com/
   probe_timeout: 8

@@ -62,10 +62,16 @@ def command_error(text):
             r"network|timed? out|timeout|connection|dns|stream disconnected|\b50[234]\b",
         ),
         ("cuda_oom", r"cuda.*out of memory|torch.cuda.OutOfMemoryError"),
+        ("system_oom", r"out of memory|oom.kill|killed process"),
+        ("dataset", r"dataset|data split|missing data|no such.*(?:csv|json|image)|offline\.datasets"),
+        ("checkpoint", r"checkpoint|state_dict|offline\.weights|weights?.*(?:missing|not found|corrupt)"),
+        ("configuration", r"config(?:uration)?.*(?:invalid|missing|mismatch)|invalid argument"),
+        ("evaluation", r"evaluation|metric.*(?:invalid|missing|failed)"),
+        ("analysis_incomplete", r"analysis.*(?:missing|incomplete)"),
     ]:
         if re.search(pattern, text, re.I):
             return kind
-    return "program"
+    return "code_bug"
 
 
 def reset_time(text, fallback):
@@ -190,6 +196,40 @@ def selected_model(config, state):
     return config.get("model")
 
 
+def drain_process_group(pgid, grace):
+    """Ensure Codex and every descendant are gone before releasing its proxy."""
+    def alive():
+        for stat in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                fields = stat.read_text().rsplit(")", 1)[1].split()
+                if int(fields[2]) == pgid and fields[0] != "Z":
+                    return True
+            except (OSError, IndexError, ValueError):
+                continue
+        return False
+
+    deadline_at = time.monotonic() + grace
+    while alive() and time.monotonic() < deadline_at:
+        time.sleep(0.05)
+    forced = alive()
+    if forced:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            return True
+        terminate_at = time.monotonic() + min(5, grace)
+        while alive() and time.monotonic() < terminate_at:
+            time.sleep(0.05)
+    if alive():
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            return not forced
+        while alive():
+            time.sleep(0.05)
+    return not forced
+
+
 def model(folder, config, state, descriptors, env):
     command = [config["codex"], "exec", "--sandbox", "workspace-write"]
     if state["session"]:
@@ -240,25 +280,45 @@ def model(folder, config, state, descriptors, env):
                 folder.parent,
                 f"Codex {'resume' if session else 'exec'} PID={process.pid} model={model_name or 'CLI默认'} {folder.name}",
             )
-            for line in process.stdout:
-                events.write(line)
-                events.flush()
+            try:
+                for line in process.stdout:
+                    events.write(line)
+                    events.flush()
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if event.get("type") == "thread.started":
+                        current = event["thread_id"]
+                        if session and current != session:
+                            raise ValueError("session mismatch")
+                        session = current
+                        write(folder / "session.json", session)
+                    if event.get("type") in ("error", "turn.failed"):
+                        errors.append(line)
+                code = process.wait()
+            except BaseException:
                 try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if event.get("type") == "thread.started":
-                    current = event["thread_id"]
-                    if session and current != session:
-                        raise ValueError("session mismatch")
-                    session = current
-                    write(folder / "session.json", session)
-                if event.get("type") in ("error", "turn.failed"):
-                    errors.append(line)
-            code = process.wait()
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait()
+                raise
+            clean_exit = drain_process_group(
+                process.pid, config.get("codex_exit_grace_seconds", 5)
+            )
     log_event(folder.parent, f"Codex exit={code} session={session}")
     result = {"exit": code, "session": session}
-    if code or not session or not (folder / "answer.json").exists():
+    if not clean_exit:
+        result["error"] = "model_process_leak"
+    elif code or not session or not (folder / "answer.json").exists():
         text = "".join(errors) + tail(stderr)
         result["error"] = (
             "model_killed" if code == -signal.SIGKILL else command_error(text)
@@ -328,19 +388,39 @@ def experiment(folder, config, descriptors):
                 stdout=log_stream,
                 stderr=subprocess.STDOUT,
                 pass_fds=descriptors,
+                start_new_session=True,
             ) as process:
                 write(folder / (stage + ".pid.json"), process.pid)
                 log_event(
                     folder.parents[1],
                     f"{stage} GPU={job['gpu']} PID={process.pid} {log}",
                 )
-                code = process.wait()
+                try:
+                    code = process.wait()
+                    clean_group = drain_process_group(
+                        process.pid, config.get("worker_exit_grace_seconds", 5)
+                    )
+                except BaseException:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        process.wait()
+                    raise
         log_event(folder.parents[1], f"{stage} GPU={job['gpu']} exit={code}")
         result["codes"][stage] = code
+        if not clean_group:
+            result.update(error="code_bug", detail=f"{stage} left child processes in its process group")
+            break
         if code:
-            result["error"] = (
-                "cuda_oom" if command_error(tail(log)) == "cuda_oom" else "program"
-            )
+            result["error"] = command_error(tail(log))
             break
         try:
             if stage == "train" and config.get("require_checkpoint", False):
@@ -349,7 +429,7 @@ def experiment(folder, config, descriptors):
             elif stage == "evaluate":
                 result["validation"] = scores(output / "validation.json")
         except (OSError, ValueError) as exc:
-            result.update(error="program", detail=str(exc))
+            result.update(error=command_error(str(exc)), detail=str(exc))
             break
     if "experiment_id" in job:
         result["research_review"] = research.analyze(
@@ -362,6 +442,11 @@ def experiment(folder, config, descriptors):
 
 
 def worker(root, folder, descriptors):
+    def requested_stop(signum, frame):
+        raise InterruptedError(f"worker received signal {signum}")
+
+    signal.signal(signal.SIGTERM, requested_stop)
+    signal.signal(signal.SIGINT, requested_stop)
     try:
         config = read(root / "config.json")
         state = read(root / "state.json")
@@ -387,7 +472,7 @@ def worker(root, folder, descriptors):
         if (folder / "done.json").exists():
             return
         result = {
-            "error": "program",
+            "error": "code_bug",
             "dir": str(folder),
             "detail": traceback.format_exc(),
         }
@@ -445,9 +530,30 @@ def launch(root, folder, gate):
 
 def barrier(root, folders, gate):
     processes = [launch(root, folder, gate) for folder in folders]
-    for process in processes:
-        if process:
+    active = [process for process in processes if process]
+    try:
+        for process in active:
             process.wait()
+    except BaseException:
+        for process in active:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        deadline_at = time.monotonic() + 10
+        for process in active:
+            if process.poll() is not None:
+                continue
+            try:
+                process.wait(timeout=max(0.1, deadline_at - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+        raise
     for folder in folders:
         with (folder / "lock").open() as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
@@ -571,6 +677,8 @@ def batch(root, state, config, jobs):
         not (root / "dispatch.json").exists() and len(jobs) > capacity(state, config)
     ):
         raise ValueError("invalid batch size")
+    config.setdefault("project_slug", research.slug(Path(config["project"]).name))
+    config.setdefault("task_slug", "research")
     journal = root / "dispatch.json"
     transaction = research.read(journal)
     if transaction is None:
@@ -617,7 +725,8 @@ def batch(root, state, config, jobs):
         eid, attempt = research.Registry(root).attempt(spec, revision, str(folder))
         for dependency in spec.get("cache_dependencies", []):
             research.cache_acquire(root, dependency, str(folder), spec)
-        output = root / "runs" / eid / f"attempt-{attempt}"
+        namespace = Path(config["project_slug"]) / config["task_slug"] / eid
+        output = root / "runs" / namespace / f"attempt-{attempt}"
         output.mkdir(parents=True, exist_ok=True)
         job = {
             "params": spec.get("params", {}),
@@ -627,7 +736,9 @@ def batch(root, state, config, jobs):
             "spec": spec,
             "code_revision": revision,
             "output_directory": str(output),
-            "artifact_directory": str(root / "artifacts" / eid / f"attempt-{attempt}"),
+            "artifact_directory": str(
+                root / "artifacts" / namespace / f"attempt-{attempt}"
+            ),
         }
         write(folder / "job.json", job)
         write(
@@ -738,6 +849,9 @@ def project_options(config, path, content=None):
         "stages",
         "require_checkpoint",
         "snapshot_exclude",
+        "snapshot_include",
+        "project_slug",
+        "task_slug",
         "min_free_gib",
     }
     if not isinstance(options, dict) or set(options) - allowed:
@@ -776,6 +890,27 @@ def validate_config(config):
         isinstance(pattern, str) and pattern for pattern in extra
     ):
         raise ValueError("snapshot_exclude 必须为文件名模式列表")
+    includes = config.get("snapshot_include", [])
+    if not isinstance(includes, list):
+        raise ValueError("snapshot_include 必须为列表")
+    for item in includes:
+        if isinstance(item, str):
+            path = item
+        elif isinstance(item, dict) and set(item) <= {"path", "max_bytes", "allow_large"}:
+            path = item.get("path")
+            if type(item.get("max_bytes", 1)) is not int or item.get("max_bytes", 1) < 1:
+                raise ValueError("snapshot_include.max_bytes")
+            if not isinstance(item.get("allow_large", False), bool):
+                raise ValueError("snapshot_include.allow_large")
+            if item.get("allow_large") and "max_bytes" not in item:
+                raise ValueError("large snapshot resource requires an explicit max_bytes approval")
+        else:
+            raise ValueError("invalid snapshot_include entry")
+        if not isinstance(path, str) or not path or Path(path).is_absolute() or ".." in Path(path).parts:
+            raise ValueError("unsafe snapshot_include path")
+    for key in ("project_slug", "task_slug"):
+        if key in config and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", config[key]):
+            raise ValueError("invalid " + key)
     minimum = config.get("min_free_gib", 0)
     if type(minimum) is not int or minimum < 0:
         raise ValueError("min_free_gib")
@@ -851,6 +986,13 @@ def validate_config(config):
             raise ValueError("missing " + key)
 
 
+def normalize_config(config):
+    """Fill defaults for older global/project configs before validation/resume."""
+    defaults = read(HERE / "config.json")
+    defaults.update(config)
+    return defaults
+
+
 def updated_config(config, force=False):
     path = Path(config["project"]) / "codex-agent.yaml"
     if not force and not config.get("auto_reload"):
@@ -860,7 +1002,7 @@ def updated_config(config, force=False):
         "project_options_sha256"
     ):
         return config
-    updated = config.copy()
+    updated = normalize_config(config)
     project_options(updated, path, content)
     validate_config(updated)
     for key in (
@@ -899,6 +1041,7 @@ def initialize(root, path, project=None, task=None, options=None):
         config = yaml.safe_load(path.read_text())
     else:
         config = read(path)
+    config = normalize_config(config)
     if options is not None:
         project_options(config, options)
         config["auto_reload"] = True
@@ -909,9 +1052,12 @@ def initialize(root, path, project=None, task=None, options=None):
     if root.resolve().is_relative_to(project) or not project.is_dir():
         raise ValueError("run directory must be outside project")
     config["project"] = str(project)
+    config.setdefault("project_slug", research.slug(project.name))
+    task_path = task or project / "task.md"
+    config.setdefault("task_slug", research.slug(Path(task_path).stem))
     validate_config(config)
     root.mkdir(parents=True, mode=0o700)
-    shutil.copyfile(task or project / "task.md", root / "task.md")
+    shutil.copyfile(task_path, root / "task.md")
     if (project / "AGENTS.md").exists():
         shutil.copyfile(project / "AGENTS.md", root / "AGENTS.md")
     else:
@@ -982,6 +1128,11 @@ def on_exit(root, config, state):
 
 
 def run(root, resume, inherited=None):
+    def requested_stop(signum, frame):
+        raise InterruptedError(f"scheduler received signal {signum}")
+
+    signal.signal(signal.SIGTERM, requested_stop)
+    signal.signal(signal.SIGINT, requested_stop)
     with (
         os.fdopen(inherited, "a")
         if inherited is not None
@@ -991,6 +1142,9 @@ def run(root, resume, inherited=None):
         write(root / "scheduler.pid.json", os.getpid())
         config = read(root / "config.json")
         state = read(root / "state.json")
+        # Reconcile leases and owner identity left by SIGKILL or machine restart.
+        # This is process-aware and never stops an unclaimed shared listener.
+        ProxyManager(config.get("proxy", {})).recover()
         with on_exit(root, config, state):
             schedule(root, resume, inherited, config, state)
 

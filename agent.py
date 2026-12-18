@@ -9,8 +9,12 @@ import subprocess
 import sys
 import time
 import uuid
+import json
 
 import lab
+import analysis_engine
+import research
+import storage as storage_tools
 from proxy_manager import ProxyError, ProxyManager, locked
 
 STORE = paths.STATE / "history-data/projects"
@@ -188,8 +192,12 @@ def live(pid):
 def status(root):
     state = lab.status(root)
     config = lab.read(root / "config.json")
-    print(f"项目：{config['project']}\n运行目录：{root}\n{summary(root)}")
+    print(
+        f"项目：{config.get('project_slug', Path(config['project']).name)} ({config['project']})"
+        f"\n任务：{config.get('task_slug', 'legacy')}\n运行目录：{root}\n{summary(root)}"
+    )
     print(f"实际存储：{root.resolve()}")
+    print(f"当前任务占用：{storage_tools.tree_bytes(root)} bytes")
     free = shutil.disk_usage(root).free / 1024**3
     print(f"运行盘可用：{free:.2f} GiB（保护阈值 {config.get('min_free_gib', 0)} GiB）")
     if state["phase"] == "paused":
@@ -230,35 +238,47 @@ def status(root):
         print("下次允许重试：", time.ctime(state["retry_at"]))
     if state.get("quota_deadline_at"):
         print("额度恢复最晚等待：", time.ctime(state["quota_deadline_at"]))
-    active = False
+    active_codex = False
     for folder, worker in state["workers"].items():
         if "done.json" in worker:
             continue
-        if live(worker.get("pid.json")):
-            active = True
+        if state["phase"] == "model" and live(worker.get("pid.json")):
+            active_codex = True
         if "job.json" in worker:
             stage = "evaluate" if "evaluate.pid.json" in worker else "train"
             pid = worker.get(stage + ".pid.json")
+            job = worker["job.json"]
             print(
-                f"GPU {worker['job.json']['gpu']} {stage} PID={pid if live(pid) else '-'} {folder}"
+                f"GPU {job['gpu']} {stage} PID={pid if live(pid) else '-'} "
+                f"实验={job.get('experiment_id', Path(folder).name)}"
             )
+            output_dir = Path(job.get("output_directory", folder))
+            progress = None
+            for candidate in (output_dir / "progress.json", output_dir / "analysis.json"):
+                try:
+                    value = lab.read(candidate)
+                except (OSError, ValueError):
+                    continue
+                if candidate.name == "progress.json":
+                    progress = value.get("iteration", value.get("step", value.get("epoch")))
+                else:
+                    curve = value.get("curve", [])
+                    if curve:
+                        progress = curve[-1].get("step", curve[-1].get("epoch"))
+                if progress is not None:
+                    break
+            if progress is not None:
+                print(f"  训练进度：{progress}")
     print(
-        f"Codex：{'运行中' if active else '未运行'} Session ID={state['session'] or '-'}"
+        f"Codex：{'运行中' if active_codex else '未运行'} Session ID={state['session'] or '-'}"
     )
     proxy = ProxyManager(config.get("proxy", {}))
     if not proxy.enabled:
         print("代理：未托管")
     else:
         try:
-            identity, _ = proxy.identity()
-            managed = (
-                proxy.owner.exists() and lab.read(proxy.owner)["listener"] == identity
-            )
-            print(
-                "代理：",
-                proxy.config["url"],
-                "托管监听" if managed else "外部监听" if identity else "未发现监听",
-            )
+            snapshot = proxy.status_snapshot()
+            print("代理：", proxy.config["url"], json.dumps(snapshot, ensure_ascii=False))
         except OSError:
             print("代理：无法读取本机监听状态")
     print("配置 GPU：", ",".join(config["gpus"]))
@@ -278,6 +298,12 @@ def status(root):
         print(stats.strip())
     except (OSError, subprocess.SubprocessError):
         print("GPU 实时利用率不可用")
+    registry = research.read(root / "experiment_registry.json", {})
+    counts = {name: sum(row.get("status") == name for row in registry.values()) for name in ("succeeded", "failed", "pending", "running")}
+    print("实验计数：", json.dumps(counts, ensure_ascii=False))
+    if state.get("notes"):
+        print("最近分析：", state["notes"][-1][:500])
+    print("后续动作：", state.get("reason") or ("等待当前阶段完成" if state["phase"] in ("model", "batch") else "进入下一轮"))
 
 
 def logs(root, follow):
@@ -331,6 +357,68 @@ def logs(root, follow):
         time.sleep(0.5)
 
 
+def experiment_rows():
+    rows = []
+    for path in sorted(STORE.glob("*/*/experiment_registry.json")):
+        root = path.parent
+        for row in research.read(path, {}).values():
+            rows.append((root, row))
+    return rows
+
+
+def select_experiment(identifier):
+    parts = identifier.split("/")
+    if len(parts) == 3:
+        project, task, eid = parts
+        matches = [(root, row) for root, row in experiment_rows() if row.get("project_slug") == project and row.get("task_slug") == task and row.get("experiment_id") == eid]
+    else:
+        matches = [(root, row) for root, row in experiment_rows() if row.get("experiment_id") == identifier]
+    if not matches:
+        raise ValueError("找不到实验 " + identifier)
+    if len(matches) > 1:
+        raise ValueError("实验名跨任务重复；请先用 experiments 查看 project/task")
+    return matches[0]
+
+
+def experiments_command(action, identifiers):
+    if action in (None, "list"):
+        for root, row in experiment_rows():
+            attempts = row.get("attempts", [])
+            duration = attempts[-1].get("duration_seconds", "-") if attempts else "-"
+            print(
+                row.get("project_slug", "legacy"),
+                row.get("task_slug", root.name),
+                row["experiment_id"],
+                row.get("method"),
+                row.get("status"),
+                json.dumps(row.get("metrics", {}), ensure_ascii=False),
+                duration,
+            )
+        return
+    if action == "show":
+        _, row = select_experiment(identifiers[0])
+        print(json.dumps(row, ensure_ascii=False, indent=2))
+        return
+    _, left = select_experiment(identifiers[0])
+    _, right = select_experiment(identifiers[1])
+    print(json.dumps(analysis_engine.compare_rows(left, right), ensure_ascii=False, indent=2))
+
+
+def storage_command(action, execute=False):
+    if action == "gc":
+        print(storage_tools.render(storage_tools.collect(STORE, dry_run=not execute)))
+    else:
+        value = storage_tools.inventory(STORE)
+        if action == "status":
+            value = {
+                "project_count": len(value["projects"]),
+                "snapshot_count": sum(len(project["snapshots"]) for project in value["projects"]),
+                "totals": value["totals"],
+                "reclaimable_bytes": value["reclaimable_bytes"],
+            }
+        print(storage_tools.render(value))
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="codex-agent", description="管理当前项目的 Codex Lab 实验"
@@ -342,6 +430,13 @@ def main():
     commands.add_parser("mail-retry", help="补发未发送的任务通知")
     proxy = commands.add_parser("proxy", help="管理本机共享代理的人工占用")
     proxy.add_argument("proxy_action", choices=("keep-on", "auto", "status"))
+    storage_parser = commands.add_parser("storage", help="审计及安全清理 Agent 存储")
+    storage_parser.add_argument("storage_action", choices=("status", "inspect", "gc"))
+    storage_parser.add_argument("--dry-run", action="store_true")
+    storage_parser.add_argument("--execute", action="store_true", help="执行已审核的安全回收清单")
+    experiments = commands.add_parser("experiments", help="列出、查看或比较科研实验")
+    experiments.add_argument("experiment_action", nargs="?", choices=("list", "show", "compare"))
+    experiments.add_argument("identifiers", nargs="*")
     for action in ("start", "status", "logs", "stop", "resume", "list", "init"):
         command = commands.add_parser(action)
         if action != "list":
@@ -370,6 +465,19 @@ def main():
         )
     if args.action == "proxy":
         proxy_command(args.proxy_action)
+        return
+    if args.action == "storage":
+        if args.storage_action != "gc" and (args.dry_run or args.execute):
+            parser.error("gc 以外的 storage 命令不接受执行选项")
+        if args.dry_run and args.execute:
+            parser.error("--dry-run 与 --execute 不能同时使用")
+        storage_command(args.storage_action, args.storage_action == "gc" and args.execute)
+        return
+    if args.action == "experiments":
+        required = {None: 0, "list": 0, "show": 1, "compare": 2}[args.experiment_action]
+        if len(args.identifiers) != required:
+            parser.error(f"{args.experiment_action or 'list'} 需要 {required} 个实验 ID")
+        experiments_command(args.experiment_action, args.identifiers)
         return
     if args.action == "list":
         for path in sorted(STORE.glob("*/*/state.json")):
