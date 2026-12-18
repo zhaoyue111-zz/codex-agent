@@ -1,10 +1,12 @@
-# 实验任务（启动前替换示例）
+# Research task template
 
-目标：在固定验证集上最大化 Dice，目标 0.90，与运行配置一致。基线为项目当前模型。
-
-- 项目入口、数据读取类及评价函数：填写相对源码路径。
-- 训练和验证数据：填写各自绝对路径及固定划分清单，不提供测试集。
-- 指标口径：Dice、mIoU 取 0–1；HD95、ASD 单位 mm。填写背景处理、空掩码、类别和病例聚合规则，固定整个研究周期。
-- 搜索空间：学习率 [0.0001, 0.0003]，batch size [2, 4]，随机种子 42。首轮运行基线，之后每次只改变一个因素。
-- 资源：单组一张卡，最多 100 epoch，按 LAB_PATIENCE 早停。OOM 优先降低 batch size 并记录有效批量。
-- 分析：说明假设、相对基线变化、失败原因和下一步，未达标时明确说明。独立测试只由研究者在锁定最终方案后另行执行。
+Task type: research (benchmark / optimization are also supported).
+Hypothesis IDs and falsifiable predictions: fill before dispatch.
+Experiment matrix: explicit method, variant, seed, fixed validation split and initialization hash.
+Metric: task-defined name, direction, aggregation rule and units.
+Budget: planned optimizer updates, learning rate, data budget and supplementary budget.
+Required evidence: full curves, validation metrics, actual configuration and budget,
+per-sample or region diagnostics when relevant, ablations and failure analysis.
+Completion: matrix + evaluation + ablation + failure analysis + hypothesis decisions
++ final report + whitelist export. Negative and inconclusive outcomes are valid.
+Never use independent test results for adaptive decisions. Compare matched budgets.

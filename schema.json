@@ -1,9 +1,58 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["analysis", "jobs"],
+  "required": [
+    "analysis",
+    "jobs"
+  ],
   "properties": {
-    "analysis": {"type": "string"},
-    "jobs": {"type": "array", "items": {"type": "string"}}
+    "analysis": {
+      "type": "string"
+    },
+    "jobs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "research_updates": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "findings.md": {
+          "type": "string"
+        },
+        "failed_approaches.md": {
+          "type": "string"
+        },
+        "unresolved_questions.md": {
+          "type": "string"
+        },
+        "next_decisions.md": {
+          "type": "string"
+        },
+        "hypotheses.json": {
+          "type": "string"
+        },
+        "completion_evidence.json": {
+          "type": "string"
+        },
+        "analysis_report.md": {
+          "type": "string"
+        },
+        "ablation_report.md": {
+          "type": "string"
+        },
+        "hypothesis_report.md": {
+          "type": "string"
+        },
+        "failure_report.md": {
+          "type": "string"
+        },
+        "public_artifacts.json": {
+          "type": "string"
+        }
+      }
+    }
   }
 }

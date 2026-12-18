@@ -11,13 +11,16 @@ import lab
 
 class NotificationTest(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
+        temp = tempfile.TemporaryDirectory(dir=lab.HERE)
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        import paths
+        for key, value in (("STATE", self.root/"codex-lab-state"), ("CONFIG",self.root/"codex-lab-config")):
+            item=patch.object(paths,key,value); item.start(); self.addCleanup(item.stop)
         env = patch.dict(os.environ, HOME=str(self.root))
         env.start()
         self.addCleanup(env.stop)
-        address = self.root / ".config/codex-lab/mail-to"
+        address = self.root / "codex-lab-config/mail-to"
         address.parent.mkdir(parents=True)
         address.write_text("lab@example.invalid")
         self.config = {

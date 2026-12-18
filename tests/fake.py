@@ -36,9 +36,11 @@ if (root / "fault").exists():
         flush=True,
     )
     sys.exit(1)
-jobs = ["{}", "{}"]
+def spec(variant, fixed=False):
+    return json.dumps(dict(method="Mock", variant=variant, seed=42, hypothesis_id="H1", params={"fixed":fixed}, dataset_split_hash="split", initialization_hash="init"))
+jobs = [spec("A"), spec("B")]
 if "cuda_oom" in prompt:
-    jobs = ['{"fixed":true}']
+    jobs = [spec("fixed", True)]
 if '"limit": "' in prompt:
     jobs = []
 Path(args[args.index("-o") + 1]).write_text(

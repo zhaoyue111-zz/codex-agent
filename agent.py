@@ -1,3 +1,4 @@
+import paths
 import argparse
 import fcntl
 import hashlib
@@ -12,8 +13,8 @@ import uuid
 import lab
 from proxy_manager import ProxyError, ProxyManager, locked
 
-STORE = Path.home() / ".local/state/codex-lab/projects"
-CONFIG = Path.home() / ".config/codex-lab/config.yaml"
+STORE = paths.STATE / "history-data/projects"
+CONFIG = paths.CONFIG / "config.yaml"
 
 
 def location(project):

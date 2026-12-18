@@ -1,0 +1,13 @@
+{
+  "task_type": "research",
+  "project": "/home/ubuntu/zy/example-project",
+  "codex": "codex", "conda": "conda", "conda_env": "",
+  "gpus": [0], "metric": "score", "mode": "max", "target": 1,
+  "patience": 8, "max_rounds": 3, "max_searches": 6, "max_repairs": 2,
+  "max_retries": 3, "model_seconds": 1800, "session_rollover_rounds": 3,
+  "quota_seconds": 18000, "quota_grace_seconds": 300,
+  "quota_retry_seconds": 600, "quota_max_delay_seconds": 1800,
+  "exclude": ["data", "weights", "results", "reference_library"],
+  "min_free_gib": 10, "stages": ["train", "evaluate"],
+  "experiment_matrix": ["K0_A_seed42", "K1_AB_seed42"]
+}

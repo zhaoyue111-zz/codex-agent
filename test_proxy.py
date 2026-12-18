@@ -65,7 +65,7 @@ class ProxyTest(unittest.TestCase):
 
     def test_training_repair_and_wake(self):
         self.cli("start")
-        self.assertEqual(self.state()["reason"], "target")
+        self.assertEqual(self.state()["reason"], "completion_incomplete")
         cycle = ["on", "probe", "model", "off"]
         timeline = self.timeline()
         self.assertCountEqual(timeline[4:6], ["start0", "start1"])

@@ -1,0 +1,14 @@
+{
+  "fixture": "100 code files, 6 experiments, one code version",
+  "before": {
+    "snapshot_count": 6,
+    "bytes": 5400000,
+    "seconds": 0.01607758505269885
+  },
+  "after": {
+    "snapshot_count": 1,
+    "bytes": 912808,
+    "seconds": 0.044791869120672345
+  },
+  "note": "Includes manifest hashing overhead. Historical snapshot copy timings were not recorded."
+}

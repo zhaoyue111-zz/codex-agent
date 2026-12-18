@@ -1,3 +1,4 @@
+import paths
 import getpass
 import hashlib
 import json
@@ -11,11 +12,11 @@ from email.message import EmailMessage
 
 
 def directory():
-    return Path.home() / ".local/state/codex-lab/mail"
+    return paths.STATE / "mail"
 
 
 def address():
-    return (Path.home() / ".config/codex-lab/mail-to").read_text().strip()
+    return (paths.CONFIG / "mail-to").read_text().strip()
 
 
 def keyring(save=False):

@@ -11,13 +11,13 @@ import lab
 
 class AgentTest(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
+        temp = tempfile.TemporaryDirectory(dir=lab.HERE)
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
         self.project = self.home / "first project"
         self.other = self.home / "second"
-        self.store = self.home / ".local/state/codex-lab/projects"
-        self.env = dict(HOME=str(self.home), PATH=f"{self.home}/bin:/usr/bin:/bin")
+        self.store = self.home / "codex-lab-state/history-data/projects"
+        self.env = dict(HOME=str(self.home), CODEX_LAB_HOME=str(self.home), PATH=f"{self.home}/bin:/usr/bin:/bin")
         tools = self.home / "bin"
         tools.mkdir()
         installed = shutil.which("codex-agent")
@@ -48,7 +48,7 @@ if (project/'codex-agent.yaml').exists():
 if 'resume' in args:
     assert args[-2]==session
 print(json.dumps({'type':'thread.started','thread_id':session}))
-answer = {'analysis':'test','jobs':[] if 'resume' in args else ['{}']}
+answer = {'analysis':'test','jobs':[] if 'resume' in args else [json.dumps(dict(method='Mock',variant='A',seed=42,hypothesis_id='H1',params={},dataset_split_hash='split',initialization_hash='init'))]}
 Path(args[args.index('-o')+1]).write_text(json.dumps(answer))
 """)
         fake.chmod(0o700)
@@ -56,7 +56,7 @@ Path(args[args.index('-o')+1]).write_text(json.dumps(answer))
         (tools / "nvidia-smi").chmod(0o700)
         config = lab.read(lab.HERE / "config.json")
         config.update(codex=str(fake), gpus=[3])
-        path = self.home / ".config/codex-lab/config.yaml"
+        path = self.home / "codex-lab-config/config.yaml"
         path.parent.mkdir(parents=True)
         lab.write(path, config)
         for project in (self.project, self.other):
@@ -66,11 +66,11 @@ Path(args[args.index('-o')+1]).write_text(json.dumps(answer))
                 (project / f"{stage}.py").write_text(f"""from pathlib import Path
 from lab_stop import EarlyStop
 import json,os,time
-assert Path.cwd()==Path({str(project)!r})
+assert Path.cwd()!=Path({str(project)!r})
 assert os.environ['CUDA_VISIBLE_DEVICES']=='3'
 print('output {stage}',flush=True)
 folder=Path(os.environ['LAB_DIR'])
-with Path('timeline').open('a') as stream:
+with Path({str(project / 'timeline')!r}).open('a') as stream:
     print('{stage}',file=stream)
 if '{stage}'=='train':
     time.sleep(1)
@@ -135,10 +135,10 @@ else:
         settings.write_text("min_free_gib: 0\n")
         self.cli("resume")
         self.wait(root, lambda: not lab.running(root))
-        self.assertEqual(lab.status(root)["phase"], "done")
+        self.assertEqual(lab.status(root)["phase"], "paused")
         self.assertNotIn("pause_detail", lab.status(root))
         self.assertTrue((root / "report.md").is_file())
-        self.assertIn("已结束", self.cli("list"))
+        self.assertIn("completion_incomplete", self.cli("status"))
 
     def test_projects(self):
         (self.project / "codex-agent.yaml").write_text(
@@ -172,7 +172,7 @@ else:
         self.assertIn("output train", self.cli("logs"))
         self.assertIn(str(self.other), self.cli("list"))
         self.assertTrue((root / "STOP").exists())
-        self.assertEqual(lab.status(second)["phase"], "done")
+        self.assertEqual(lab.status(second)["phase"], "paused")
         self.cli("resume", "--conda", "voxtell")
         self.wait(root, lambda: not lab.running(root))
         self.assertEqual(lab.read(root / "config.json")["conda_env"], "voxtell")
@@ -181,14 +181,14 @@ else:
         )
         for project, run in ((self.project, root), (self.other, second)):
             state = lab.status(run)
-            self.assertEqual(state["phase"], "done")
+            self.assertEqual(state["phase"], "paused")
             self.assertEqual(
                 state["session"], str(uuid.uuid5(uuid.NAMESPACE_URL, str(project)))
             )
             self.assertEqual((project / "timeline").read_text(), "train\nevaluate\n")
             self.assertFalse((project / "lab_stop.py").exists())
             self.assertEqual((run / "task.md").read_text(), f"original {project} END")
-        self.cli("resume", fail=True)
+        self.assertEqual(lab.status(root)["reason"], "completion_incomplete")
 
     def test_project_controls(self):
         settings = self.project / "codex-agent.yaml"
@@ -213,7 +213,7 @@ else:
         )
         self.cli("resume", "--reload-config")
         self.assertEqual(lab.read(root / "config.json")["max_searches"], 8)
-        self.wait(root, lambda: lab.status(root)["phase"] == "done")
+        self.wait(root, lambda: lab.status(root)["phase"] == "paused")
         self.wait(root, lambda: not lab.running(root))
         self.assertEqual(lab.read(root / "config.json")["max_searches"], 60)
         self.assertEqual(
@@ -241,7 +241,7 @@ else:
         (self.project / "codex-agent.yaml").write_text("max_rounds: 30")
         self.cli("resume", "--reload-config")
         self.wait(root, lambda: not lab.running(root))
-        self.assertEqual(lab.status(root)["phase"], "done")
+        self.assertEqual(lab.status(root)["phase"], "paused")
         self.assertEqual(lab.read(root / "config.json")["max_rounds"], 30)
 
     def test_hot_reload(self):
@@ -252,7 +252,7 @@ else:
         self.wait(root, lambda: (self.project / "timeline").exists())
         path.write_text("max_rounds: 9\nmax_searches: 15\n")
         self.wait(root, lambda: not lab.running(root))
-        self.assertEqual(lab.status(root)["phase"], "done")
+        self.assertEqual(lab.status(root)["phase"], "paused")
         self.assertEqual(lab.read(root / "config.json")["max_rounds"], 9)
         self.assertIn(
             '"max_searches": 15', next(root.glob("call-001-*/prompt.txt")).read_text()

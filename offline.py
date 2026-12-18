@@ -20,11 +20,11 @@ def main():
         NO_ALBUMENTATIONS_UPDATE="1",
     )
     folder = Path(os.environ["LAB_DIR"])
-    manifest = json.loads((folder.parents[1] / "config.json").read_text()).get(
+    manifest = json.loads((Path(os.environ.get("LAB_STATE_DIR", folder)).parents[1] / "config.json").read_text()).get(
         "offline", {}
     )
     sys.path[0] = str(Path.cwd())
-    for name in ("train.py", "evaluate.py"):
+    for name in (sys.argv[1],):
         if not Path(name).is_file():
             raise FileNotFoundError(name)
     for key in ("weights", "datasets"):

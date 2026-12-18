@@ -71,6 +71,8 @@ def owns_listener(pid):
     if len(listeners) != 1:
         return False
     children = Path(f"/proc/{pid}/task/{pid}/children")
+    if not children.parent.parent.exists():
+        return False
     for thread in children.parent.parent.iterdir():
         try:
             for child in (thread / "children").read_text().split():

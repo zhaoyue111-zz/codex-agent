@@ -1,3 +1,4 @@
+import paths
 import fcntl
 import hashlib
 import http.client
@@ -99,7 +100,7 @@ class ProxyManager:
         if not self.enabled:
             return
         self.port = urlsplit(config["url"]).port
-        directory = Path.home() / ".codex-lab-proxy" / str(self.port)
+        directory = paths.STATE / "proxy" / str(self.port)
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.mutex = directory / "lock"
         self.leases = directory / "leases"

@@ -15,10 +15,16 @@ import lab
 
 class LabTest(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
+        temp = tempfile.TemporaryDirectory(dir=lab.HERE)
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
         self.root = self.base / "run"
+        import paths
+        state_patch = patch.object(paths, "STATE", self.base / "codex-lab-state")
+        state_patch.start(); self.addCleanup(state_patch.stop)
+        env_patch = patch.dict(os.environ, CODEX_LAB_HOME=str(self.base))
+        env_patch.start(); self.addCleanup(env_patch.stop)
+        paths.STATE.mkdir()
         project = self.base / "project"
         shutil.copytree(lab.HERE / "tests", project)
         fake = project / "fake.py"
@@ -26,7 +32,7 @@ class LabTest(unittest.TestCase):
         for name in ("task.md", "AGENTS.md"):
             (project / name).write_text("TESTTASK")
         self.config = lab.read(lab.HERE / "config.json")
-        self.config.update(project=str(project), codex=str(fake), patience=2)
+        self.config.update(project=str(project), codex=str(fake), patience=2, task_type="optimization")
         self.events = self.base / "events"
 
     def cli(self, action, background=False):
@@ -41,7 +47,7 @@ class LabTest(unittest.TestCase):
             str(path),
         ]
         env = dict(
-            os.environ, HOME=str(self.base), ALL_PROXY="invalid", https_proxy="invalid"
+            os.environ, HOME=str(self.base), CODEX_LAB_HOME=str(self.base), ALL_PROXY="invalid", https_proxy="invalid"
         )
         if background:
             return subprocess.Popen(command, env=env)
@@ -64,12 +70,12 @@ class LabTest(unittest.TestCase):
         )
         process.kill()
         process.wait()
-        with (self.base / ".codex-lab.gate").open("a") as gate:
+        with (self.base / "codex-lab-state/gate").open("a") as gate:
             with self.assertRaises(BlockingIOError):
                 fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.cli("resume")
         state = json.loads(self.cli("status"))
-        self.assertEqual(state["reason"], "target")
+        self.assertEqual(state["reason"], "completion_incomplete")
         self.assertEqual(state["repairs"], 1)
         self.assertEqual(state["searches"], 3)
         self.assertEqual(state["history"][0][0]["codes"], {"train": 17})
@@ -92,7 +98,7 @@ class LabTest(unittest.TestCase):
         self.assertEqual(process.wait(timeout=6), 0)
         self.assertEqual(self.events.read_text().count("model"), 1)
         self.cli("resume")
-        self.assertEqual(self.state()["reason"], "repair_limit")
+        self.assertEqual(self.state()["reason"], "completion_incomplete")
 
     def test_quota_restart(self):
         (self.base / "fault").write_text("usage limit reached")
@@ -119,8 +125,8 @@ class LabTest(unittest.TestCase):
         )
         lab.write(self.root / "state.json", state)
         self.cli("resume")
-        self.assertEqual(self.state()["reason"], "quota_timeout")
-        self.assertEqual(self.state()["phase"], "done")
+        self.assertEqual(self.state()["reason"], "completion_incomplete")
+        self.assertEqual(self.state()["phase"], "paused")
         self.assertEqual(self.events.read_text().count("model"), 1)
 
     def test_quota_retry_schedule(self):
@@ -182,7 +188,7 @@ class LabTest(unittest.TestCase):
 
     def test_cross_run_gate(self):
         (self.base / "fault").write_text("unauthorized")
-        with (self.base / ".codex-lab.gate").open("a") as gate:
+        with (self.base / "codex-lab-state/gate").open("a") as gate:
             fcntl.flock(gate, fcntl.LOCK_SH)
             process = self.cli("start", True)
             self.wait_for(

@@ -1,3 +1,6 @@
 __pycache__/
 .ruff_cache/
 .pytest_cache/
+tmp*/
+regression.log
+staged_files.txt

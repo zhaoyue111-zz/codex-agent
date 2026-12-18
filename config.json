@@ -1,5 +1,7 @@
 {
   "project": "../my-project",
+  "task_type": "research",
+  "experiment_matrix": [],
   "codex": "codex",
   "conda": "conda",
   "conda_env": "",
@@ -18,5 +20,9 @@
   "quota_grace_seconds": 300,
   "quota_retry_seconds": 600,
   "quota_max_delay_seconds": 1800,
-  "exclude": ["data", "datasets", "checkpoints", "outputs", "wandb", ".env", "*.pt", "*.ckpt"]
+  "exclude": ["data", "datasets", "checkpoints", "outputs", "wandb", ".env", "*.pt", "*.ckpt"],
+  "stages": ["train", "evaluate"],
+  "require_checkpoint": false,
+  "max_code_file_bytes": 2097152,
+  "min_free_gib": 1
 }

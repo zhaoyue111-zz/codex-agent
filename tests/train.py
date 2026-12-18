@@ -5,7 +5,7 @@ import time
 from lab_stop import EarlyStop
 
 folder = Path(os.environ["LAB_DIR"])
-root = folder.parents[2]
+root = Path(os.environ["LAB_STATE_DIR"]).parents[2]
 assert not any(key.lower().endswith("_proxy") for key in os.environ)
 assert os.environ["HF_HUB_OFFLINE"] == "1"
 assert not (root / "online").exists()

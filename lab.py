@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import paths
 import argparse
 from contextlib import contextmanager
 import datetime
@@ -17,6 +18,7 @@ import tempfile
 import time
 import traceback
 import mail_notice
+import research
 
 from proxy_manager import (
     ProxyManager,
@@ -28,7 +30,7 @@ from proxy_manager import (
 )
 
 HERE = Path(__file__).resolve().parent
-METRICS = ("Dice", "mIoU", "HD95", "ASD")
+METRICS = ()  # Metrics are supplied by tasks, never a domain-specific scheduler constant.
 
 
 def read(path):
@@ -178,9 +180,7 @@ def deadline(process, seconds):
 
 
 def selected_model(config, state):
-    failed = state["history"] and any(
-        "error" in job for job in state["history"][-1]
-    )
+    failed = state["history"] and any("error" in job for job in state["history"][-1])
     if (
         failed
         and config.get("fallback_model")
@@ -215,25 +215,30 @@ def model(folder, config, state, descriptors, env):
     errors = []
     session = state["session"]
     stderr = folder / "stderr.log"
-    with (folder / "prompt.txt").open() as prompt, stderr.open("w") as err, (
-        folder / "events.jsonl"
-    ).open("w") as events:
-        with subprocess.Popen(
-            command,
-            cwd=config["project"],
-            env=dict(env, CUDA_VISIBLE_DEVICES=""),
-            stdin=prompt,
-            stdout=subprocess.PIPE,
-            stderr=err,
-            text=True,
-            errors="replace",
-            start_new_session=True,
-            pass_fds=descriptors,
-        ) as process, deadline(process, config["model_seconds"]):
+    with (
+        (folder / "prompt.txt").open() as prompt,
+        stderr.open("w") as err,
+        (folder / "events.jsonl").open("w") as events,
+    ):
+        with (
+            subprocess.Popen(
+                command,
+                cwd=config["project"],
+                env=dict(env, CUDA_VISIBLE_DEVICES=""),
+                stdin=prompt,
+                stdout=subprocess.PIPE,
+                stderr=err,
+                text=True,
+                errors="replace",
+                start_new_session=True,
+                pass_fds=descriptors,
+            ) as process,
+            deadline(process, config["model_seconds"]),
+        ):
             write(folder / "pid.json", process.pid)
             log_event(
                 folder.parent,
-                f'Codex {"resume" if session else "exec"} PID={process.pid} model={model_name or "CLI默认"} {folder.name}',
+                f"Codex {'resume' if session else 'exec'} PID={process.pid} model={model_name or 'CLI默认'} {folder.name}",
             )
             for line in process.stdout:
                 events.write(line)
@@ -267,9 +272,13 @@ def model(folder, config, state, descriptors, env):
 
 def scores(path):
     data = read(path)
-    if set(data) != set(METRICS) or any(
-        type(value) not in (int, float) or not math.isfinite(value)
-        for value in data.values()
+    if (
+        not isinstance(data, dict)
+        or not data
+        or any(
+            type(value) not in (int, float) or not math.isfinite(value)
+            for value in data.values()
+        )
     ):
         raise ValueError("invalid validation metrics")
     return data
@@ -280,7 +289,7 @@ def experiment(folder, config, descriptors):
     env = dict(
         clean_env(),
         CONDA_OFFLINE="true",
-        CUDA_VISIBLE_DEVICES=job["gpu"],
+        CUDA_VISIBLE_DEVICES=str(job["gpu"]),
         LAB_DIR=str(folder),
         LAB_METRIC=config["metric"],
         LAB_MODE=config["mode"],
@@ -288,12 +297,15 @@ def experiment(folder, config, descriptors):
     )
     for key in ("OPENAI_API_KEY", "CODEX_API_KEY"):
         env.pop(key, None)
-    cwd = folder / "src"
-    if config.get("project_cwd"):
-        cwd = config["project"]
-        env["PYTHONPATH"] = os.pathsep.join(
-            filter(None, [str(folder / "helpers"), env.get("PYTHONPATH")])
-        )
+    cwd = (folder / "src").resolve()
+    if "code_revision" in job:
+        research.verify_snapshot(cwd)
+    output = Path(job.get("output_directory", folder))
+    env["LAB_DIR"] = str(output)
+    env["LAB_STATE_DIR"] = str(folder)
+    env["LAB_CODE_REVISION"] = job.get("code_revision", "legacy")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONPATH"] = str(HERE)
     command = [sys.executable, "-u"]
     if config["conda_env"]:
         command = [
@@ -306,24 +318,24 @@ def experiment(folder, config, descriptors):
             "-u",
         ]
     result = {"dir": str(folder), "job": job, "codes": {}}
-    for stage in ("train", "evaluate"):
+    for stage in config.get("stages", ["train", "evaluate"]):
         log = folder / (stage + ".log")
-        with log.open("w") as output:
+        with log.open("w") as log_stream:
             with subprocess.Popen(
                 command + [str(HERE / "offline.py"), stage + ".py"],
                 cwd=cwd,
                 env=env,
-                stdout=output,
+                stdout=log_stream,
                 stderr=subprocess.STDOUT,
                 pass_fds=descriptors,
             ) as process:
                 write(folder / (stage + ".pid.json"), process.pid)
                 log_event(
                     folder.parents[1],
-                    f'{stage} GPU={job["gpu"]} PID={process.pid} {log}',
+                    f"{stage} GPU={job['gpu']} PID={process.pid} {log}",
                 )
                 code = process.wait()
-        log_event(folder.parents[1], f'{stage} GPU={job["gpu"]} exit={code}')
+        log_event(folder.parents[1], f"{stage} GPU={job['gpu']} exit={code}")
         result["codes"][stage] = code
         if code:
             result["error"] = (
@@ -331,14 +343,21 @@ def experiment(folder, config, descriptors):
             )
             break
         try:
-            if stage == "train":
-                if not (folder / "best.ckpt").stat().st_size:
+            if stage == "train" and config.get("require_checkpoint", False):
+                if not (output / "best.ckpt").stat().st_size:
                     raise ValueError("empty checkpoint")
-            else:
-                result["validation"] = scores(folder / "validation.json")
+            elif stage == "evaluate":
+                result["validation"] = scores(output / "validation.json")
         except (OSError, ValueError) as exc:
             result.update(error="program", detail=str(exc))
             break
+    if "experiment_id" in job:
+        result["research_review"] = research.analyze(
+            output, job["spec"], config["metric"], config["mode"]
+        )
+        research.export(
+            output, Path(job["artifact_directory"]), job["spec"], job["code_revision"]
+        )
     return result
 
 
@@ -372,6 +391,20 @@ def worker(root, folder, descriptors):
             "dir": str(folder),
             "detail": traceback.format_exc(),
         }
+    job = research.read(folder / "job.json", {})
+    if "experiment_id" in job and "error" in result:
+        output = Path(job["output_directory"])
+        write(
+            output / "diagnostics.json",
+            {
+                "failure": result.get("error"),
+                "detail": result.get("detail", ""),
+                "codes": result.get("codes", {}),
+            },
+        )
+        research.export(
+            output, Path(job["artifact_directory"]), job["spec"], job["code_revision"]
+        )
     write(folder / "done.json", result)
 
 
@@ -433,7 +466,7 @@ def best(state, config):
 
 def limit(state, config):
     winner = best(state, config)
-    if winner:
+    if winner and config.get("task_type", "research") == "optimization":
         score = winner["validation"][config["metric"]]
         if (
             score >= config["target"]
@@ -452,31 +485,9 @@ def limit(state, config):
 
 
 def report(root, state, config):
-    winner = best(state, config)
-    lines = [
-        "# 实验报告",
-        "",
-        f"状态：{state['phase']} {state.get('reason','')}",
-        f"选择规则：验证集 {config['metric']} ({config['mode']})，目标 {config['target']}",
-        "最佳实验：" + (winner["dir"] if winner else "暂无"),
-        "",
-        "|轮次|实验|状态|Dice|mIoU|HD95|ASD|",
-        "|---|---|---|---|---|---|---|",
-    ]
-    for index, batch in enumerate(state["history"], 1):
-        for job in batch:
-            values = "|".join(
-                str(job.get("validation", {}).get(name, "-")) for name in METRICS
-            )
-            lines.append(
-                f"|{index}|[{Path(job['dir']).name}]({Path(job['dir']).relative_to(root)}/)|{job.get('error','成功')}|{values}|"
-            )
-    for index, note in enumerate(state["notes"]):
-        lines.extend(
-            ["", f"## 第 {index} 轮后分析" if index else "## 初始方案", "", note]
-        )
-    (root / "report.tmp").write_text("\n".join(lines) + "\n")
-    (root / "report.tmp").replace(root / "report.md")
+    research.report(root, config)
+    research.export_reports(root)
+    (root / "report.md").write_text((root / "research_report.md").read_text())
 
 
 def capacity(state, config):
@@ -492,12 +503,14 @@ def prepare(root, state, config):
             sessions.append(state["session"])
         log_event(
             root,
-            f'Session rollover after round={state["round"]}; archived={state["session"]}',
+            f"Session rollover after round={state['round']}; archived={state['session']}",
         )
         state.update(session=None, session_started_round=state["round"])
     folder = Path(tempfile.mkdtemp(prefix=f"call-{state['round']:03}-", dir=root))
     reason = limit(state, config)
     context = {key: state[key] for key in ("round", "searches", "repairs")}
+    context["research_memory"] = research.memory(root)
+    context["completion_missing"] = research.contract(root, config)
     context.update(
         last=state["history"][-1] if state["history"] else [],
         best=best(state, config),
@@ -528,10 +541,16 @@ def prepare(root, state, config):
 否则制定方案，必要时修复失败，修改当前项目代码，提供根目录 train.py、evaluate.py。
 两者由调度器分别执行，工作目录是{workdir}，所有输出写到各自 LAB_DIR，不得启动后台任务或模型。数据用绝对路径。
 训练和评估必须完全离线，禁止下载、远程跟踪或启用代理。只使用本地权重、数据和依赖，缺少时明确报告。
-预检资源清单：{json.dumps(config.get('offline',{}),ensure_ascii=False)}
+预检资源清单：{json.dumps(config.get("offline", {}), ensure_ascii=False)}
 环境 LAB_DIR 为本组输出目录，读取其 job.json 的 params 对象。训练使用自动注入的 lab_stop.py：
 from lab_stop import EarlyStop；实例 stop=EarlyStop()；每轮若 stop.update(验证指标值, lambda path: 保存模型到path) 为真则停止。
-独立评估读取 LAB_DIR/best.ckpt，仅在验证集计算并写 LAB_DIR/validation.json，恰含 Dice,mIoU,HD95,ASD 四个数值。
+独立评估仅在预定义验证集计算，写 LAB_DIR/validation.json，指标由任务配置指定。
+必须写 analysis.json：actual_config、curve（完整 step/指标 序列）、validation、checkpoints（path/sha256）、sample_metrics、actual_budget、diagnostics。
+方法、划分、初始化、学习率、预算、有效更新均需核对；诊断结论引用具体证据。不得用测试集调参。
+每项 job 包含 method、variant、seed、hypothesis_id、params、dataset_split_hash、initialization_hash、cache_dependencies。
+补充实验须包含 supplemental 对象：question、observations、hypothesis、variables、control、criterion、budget、completion_impact、round、selection_split=validation。
+Research 完成取决于完成合同，不取决于任意指标目标。负结果合法；先诊断共同异常，证据不足时规划有限补充实验。
+实验代码只读，所有配置和输出位于 LAB_DIR。通过 research_updates 返回研究记忆和 completion_evidence.json 的更新，调度器负责写入；不得伪造完成。只有确认报告为聚合内容且不含敏感信息后，才在 public_artifacts.json 中逐项声明 aggregate_only=true、contains_sensitive_data=false。
 返回 analysis 中文分析与方案；jobs 为最多 slots 个不同参数组，每项是 JSON 对象编码的字符串，无参数用 "{{}}"；空数组表示结束。
 当前状态：{json.dumps(context, ensure_ascii=False)}"""
     (folder / "prompt.txt").write_text(prompt)
@@ -539,50 +558,93 @@ from lab_stop import EarlyStop；实例 stop=EarlyStop()；每轮若 stop.update
 
 
 def snapshot(config, target):
-    shutil.copytree(
-        config["project"],
-        target,
-        symlinks=True,
-        ignore=shutil.ignore_patterns(
-            ".git",
-            ".venv",
-            "__pycache__",
-            *config["exclude"],
-            *config.get("snapshot_exclude", []),
-        ),
+    store = research.Snapshots(
+        Path(config.get("snapshot_store", target.parent / "code_versions"))
     )
+    source, revision = store.acquire(config["project"], str(target), config)
+    target.symlink_to(source, target_is_directory=True)
+    return revision
 
 
 def batch(root, state, config, jobs):
-    if not isinstance(jobs, list) or len(jobs) > capacity(state, config):
+    if not isinstance(jobs, list) or (
+        not (root / "dispatch.json").exists() and len(jobs) > capacity(state, config)
+    ):
         raise ValueError("invalid batch size")
-    number = state["round"] + 1
-    base = Path(tempfile.mkdtemp(prefix=f"round-{number:03}-", dir=root))
+    journal = root / "dispatch.json"
+    transaction = research.read(journal)
+    if transaction is None:
+        number = state["round"] + 1
+        base = Path(tempfile.mkdtemp(prefix=f"round-{number:03}-", dir=root))
+        transaction = {
+            "number": number,
+            "base": str(base),
+            "jobs": jobs,
+            "searches": state["searches"],
+            "repairs": state["repairs"],
+        }
+        research.write(journal, transaction)
+    number = transaction["number"]
+    base = Path(transaction["base"])
+    jobs = transaction["jobs"]
     folders = []
     for index, raw in enumerate(jobs):
-        params = json.loads(raw)
-        if not isinstance(params, dict):
-            raise ValueError("expected parameter object")
+        spec = json.loads(raw)
+        if not isinstance(spec, dict):
+            raise ValueError("expected experiment specification")
         folder = base / f"job-{index}"
-        folder.mkdir()
-        write(folder / "job.json", {"params": params, "gpu": config["gpus"][index]})
-        source = folder / "src"
-        snapshot(config, source)
-        if config.get("project_cwd"):
-            source = folder / "helpers"
-            source.mkdir()
-        if (source / "lab_stop.py").is_symlink():
-            raise ValueError("reserved lab_stop.py")
-        shutil.copyfile(HERE / "lab_stop.py", source / "lab_stop.py")
+        folder.mkdir(exist_ok=True)
+        config = dict(config, snapshot_store=str(root / "code_versions"))
+        if (folder / "src").exists():
+            revision = research.read(folder / "src" / "manifest.json")["revision"]
+        else:
+            revision = snapshot(config, folder / "src")
+        proposed_id = (
+            f"{spec.get('method')}_{spec.get('variant')}_seed{spec.get('seed')}"
+        )
+        if (
+            config.get("experiment_matrix")
+            and proposed_id not in config["experiment_matrix"]
+            and not spec.get("supplemental")
+        ):
+            raise ValueError(
+                "unplanned experiment requires supplemental diagnostic plan"
+            )
+        if config.get("task_type") == "benchmark" and spec.get("supplemental"):
+            raise ValueError("benchmark is restricted to its predefined matrix")
+        if spec.get("supplemental"):
+            research.supplement(root, spec["supplemental"], owner=str(folder))
+        eid, attempt = research.Registry(root).attempt(spec, revision, str(folder))
+        for dependency in spec.get("cache_dependencies", []):
+            research.cache_acquire(root, dependency, str(folder), spec)
+        output = root / "runs" / eid / f"attempt-{attempt}"
+        output.mkdir(parents=True, exist_ok=True)
+        job = {
+            "params": spec.get("params", {}),
+            "gpu": config["gpus"][index],
+            "experiment_id": eid,
+            "attempt": attempt,
+            "spec": spec,
+            "code_revision": revision,
+            "output_directory": str(output),
+            "artifact_directory": str(root / "artifacts" / eid / f"attempt-{attempt}"),
+        }
+        write(folder / "job.json", job)
+        write(
+            output / "job.json",
+            {"params": spec.get("params", {}), "experiment_id": eid},
+        )
         folders.append(str(folder))
     if state["history"] and any("error" in job for job in state["history"][-1]):
-        state["repairs"] += 1
+        state["repairs"] = transaction["repairs"] + 1
     state.update(
         phase="batch",
         round=number,
-        searches=state["searches"] + len(jobs),
+        searches=transaction["searches"] + len(jobs),
         folders=folders,
     )
+    write(root / "state.json", state)
+    journal.unlink()
 
 
 def consume(root, state, config, result):
@@ -611,15 +673,25 @@ def consume(root, state, config, result):
         return
     clear_quota_wait(state)
     answer = result["answer"]
+    research.apply_updates(root, answer.get("research_updates", {}))
     state["retries"] = 0
     state["notes"].append(answer["analysis"])
     reason = limit(state, config)
     if reason or not answer["jobs"]:
-        state.update(phase="done", reason=reason or "agent_stop")
+        research.report(root, config)
+        research.export_reports(root)
+        missing = research.contract(root, config)
+        state.update(
+            phase="paused" if missing else "done",
+            reason="completion_incomplete" if missing else (reason or "agent_stop"),
+            completion_missing=missing,
+        )
     else:
         try:
             batch(root, state, config, answer["jobs"])
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OSError) as exc:
+            if not isinstance(exc, OSError):
+                research.abort_dispatch(root, str(exc))
             state.update(phase="paused", reason=str(exc))
 
 
@@ -659,6 +731,12 @@ def project_options(config, path, content=None):
         "metric",
         "mode",
         "target",
+        "task_type",
+        "experiment_matrix",
+        "snapshot_store",
+        "max_code_file_bytes",
+        "stages",
+        "require_checkpoint",
         "snapshot_exclude",
         "min_free_gib",
     }
@@ -671,6 +749,28 @@ def project_options(config, path, content=None):
 
 
 def validate_config(config):
+    if config.get("task_type", "research") not in (
+        "research",
+        "benchmark",
+        "optimization",
+    ):
+        raise ValueError("invalid task_type")
+    if not all(
+        isinstance(x, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", x)
+        for x in config.get("stages", ["train", "evaluate"])
+    ):
+        raise ValueError("invalid stages")
+    matrix = config.get("experiment_matrix", [])
+    if not isinstance(matrix, list) or not all(
+        isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", item)
+        for item in matrix
+    ):
+        raise ValueError("invalid experiment_matrix")
+    if not isinstance(config.get("require_checkpoint", False), bool):
+        raise ValueError("require_checkpoint must be boolean")
+    maximum_code_size = config.get("max_code_file_bytes", 2 * 1024**2)
+    if type(maximum_code_size) is not int or maximum_code_size < 1:
+        raise ValueError("max_code_file_bytes")
     extra = config.get("snapshot_exclude", [])
     if not isinstance(extra, list) or not all(
         isinstance(pattern, str) and pattern for pattern in extra
@@ -708,7 +808,8 @@ def validate_config(config):
     ):
         raise ValueError("expected distinct GPU indices")
     if (
-        config["metric"] not in METRICS
+        not isinstance(config["metric"], str)
+        or not config["metric"]
         or config["mode"] not in ("min", "max")
         or type(config["target"]) not in (int, float)
         or not math.isfinite(config["target"])
@@ -732,9 +833,10 @@ def validate_config(config):
         ("quota_retry_seconds", 600),
         ("quota_max_delay_seconds", 1800),
     )
-    if not any(key in config for key, _ in quota_options) and config.get(
-        "quota_seconds"
-    ) == 21600:
+    if (
+        not any(key in config for key, _ in quota_options)
+        and config.get("quota_seconds") == 21600
+    ):
         config["quota_seconds"] = 18000
     for key, default in quota_options:
         value = config.setdefault(key, default)
@@ -761,8 +863,15 @@ def updated_config(config, force=False):
     updated = config.copy()
     project_options(updated, path, content)
     validate_config(updated)
-    for key in ("metric", "mode", "target", "patience"):
-        if updated[key] != config[key]:
+    for key in (
+        "metric",
+        "mode",
+        "target",
+        "patience",
+        "task_type",
+        "experiment_matrix",
+    ):
+        if updated.get(key) != config.get(key):
             raise ValueError(f"运行中不能修改 {key}，请恢复原值")
     updated["auto_reload"] = True
     return updated
@@ -794,7 +903,7 @@ def initialize(root, path, project=None, task=None, options=None):
         project_options(config, options)
         config["auto_reload"] = True
     if project is not None:
-        config["project_cwd"] = True
+        config["project_cwd"] = False
     else:
         project = (path.parent / config["project"]).resolve()
     if root.resolve().is_relative_to(project) or not project.is_dir():
@@ -807,7 +916,9 @@ def initialize(root, path, project=None, task=None, options=None):
         shutil.copyfile(project / "AGENTS.md", root / "AGENTS.md")
     else:
         (root / "AGENTS.md").touch()
-    snapshot(config, root / "baseline")
+    config["snapshot_store"] = str(root / "code_versions")
+    research.memory(root)
+    # Source is materialized at dispatch, after disk guards, not at initialization.
     write(root / "config.json", config)
     write(
         root / "state.json",
@@ -829,24 +940,24 @@ def initialize(root, path, project=None, task=None, options=None):
 
 @contextmanager
 def phase_gate(phase):
-    own = Path.home() / ".codex-lab.gate"
-    opposite = Path.home() / ".codex-lab.models"
+    own = paths.STATE / "gate"
+    opposite = paths.STATE / "models"
     if phase == "model":
         own, opposite = opposite, own
     with own.open("a") as gate:
-        with locked(Path.home() / ".codex-lab.admit"), locked(opposite):
+        with locked(paths.STATE / "admit"), locked(opposite):
             fcntl.flock(gate, fcntl.LOCK_SH)
         yield gate
 
 
 def notify(root, config, state):
-    if not (Path.home() / ".config/codex-lab/mail-to").is_file():
+    if not (paths.CONFIG / "mail-to").is_file():
         return
     try:
         path = mail_notice.enqueue(root, config, state, best(state, config))
         if path.exists():
             result = subprocess.run(
-                ["/usr/bin/python3", "-I", str(HERE / "mail_notice.py"), "flush"],
+                ["/usr/bin/python3", "-E", str(HERE / "mail_notice.py"), "flush"],
                 env=clean_env(),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -886,6 +997,15 @@ def run(root, resume, inherited=None):
 
 def schedule(root, resume, inherited, config, state):
     stop = root / "STOP"
+    if (root / "dispatch.json").exists():
+        try:
+            batch(root, state, config, research.read(root / "dispatch.json")["jobs"])
+        except (ValueError, TypeError, OSError) as exc:
+            if not isinstance(exc, OSError):
+                research.abort_dispatch(root, str(exc))
+            state.update(phase="paused", reason=str(exc))
+            write(root / "state.json", state)
+            return
     if resume:
         if inherited is None:
             stop.unlink(missing_ok=True)
@@ -894,10 +1014,13 @@ def schedule(root, resume, inherited, config, state):
     while True:
         write(root / "state.json", state)
         report(root, state, config)
+        if state["phase"] == "done" and research.contract(root, config):
+            state.update(phase="paused", reason="completion_incomplete")
+            write(root / "state.json", state)
         phase = state["phase"]
         log_event(
             root,
-            f'round={state["round"]} phase={phase} {state.get("reason", "")} retry_at={state.get("retry_at", "-")}',
+            f"round={state['round']} phase={phase} {state.get('reason', '')} retry_at={state.get('retry_at', '-')}",
         )
         if stop.exists() or phase in ("paused", "done"):
             print(phase, state.get("reason", ""), flush=True)
@@ -947,6 +1070,16 @@ def schedule(root, resume, inherited, config, state):
             if phase == "model":
                 consume(root, state, config, results[0])
             else:
+                for folder_name, result in zip(state["folders"], results):
+                    job = read(Path(folder_name) / "job.json")
+                    if "experiment_id" in job:
+                        research.Registry(root).finish(
+                            job["experiment_id"], job["attempt"], result
+                        )
+                        research.release_caches(root, str(Path(folder_name)))
+                        research.Snapshots(root / "code_versions").release(
+                            job["code_revision"], str(Path(folder_name) / "src")
+                        )
                 state["history"].append(results)
                 state.update(phase="ready", folders=[])
         else:
