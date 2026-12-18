@@ -1,14 +1,15 @@
 # Research Agent architecture
 
-工作目录：`/home/ubuntu/zy`。Agent 源码：`zy/codex-lab`；命令：`zy/codex-agent`。
+工作目录：`/home/ubuntu/zy/codex-agent`。Agent 源码与命令、专属配置和状态统一放在该目录下。
 本次未运行 CUE-SFDA 或其他真实模型。旧实验仅迁移、保留，不自动转换或恢复训练。
 
 ## 控制与数据分层
 
 - `lab.py`：scheduler、worker、派发日志、进程锁、恢复、预算和完成合同调用。
 - `research.py`：内容寻址版本库、实验 registry、依赖引用、统一分析审查、独立白名单 exporter、证据合同、研究记忆。
-- `paths.py`：统一位置。默认 Agent 配置为 `zy/codex-lab-config`，状态为 `zy/codex-lab-state`。隔离测试可通过 `CODEX_LAB_HOME` 指向测试目录。
+- `paths.py`：统一位置。默认 Agent 配置为 `private-config`，状态为 `runtime-state`。隔离测试可通过 `CODEX_AGENT_HOME`（兼容 `CODEX_LAB_HOME`）指向测试目录。
 - 用户项目保留其原位置；不对其 Git index、HEAD、暂存区或未提交修改进行操作。
+- `runtime-state/history-data/projects` 是历史运行存储目标；`private-config` 保存本机私有设置。两者均被 Git 忽略。原 45 GB history-data 迁移副本在本机复核时缺失，Trash 中只剩 `.trashinfo` 来源记录；CUE-SFDA 项目内的历史 `codex-lab` 目录仍保留。
 - 每个任务 root 下：`code_versions/<sha256>` 保存代码；`runs/<method_variant_seedN>/attempt-N` 保存运行输出及权重；`artifacts/<experiment_id>/attempt-N` 保存科研白名单产物。
 - `round-*/job-*`、锁、PID、claimed、session、prompt、配置历史、scheduler state 仅存在于内部状态层。`runs` 也不是发布目录，只有 `artifacts` 可用于交付。
 
@@ -85,4 +86,4 @@ exporter 只导出指定配置、数值指标、曲线、诊断、消融、分�
 
 见 `config.research.example.json`。复制示例后配置真实项目、矩阵、指标、split/checkpoint hash。旧 `{}` 参数组会安全暂停，需要转换为显式 spec。旧项目直接 cwd 写文件需改为 LAB_DIR；输出不可写代码版本。旧配置的 domain metric 可继续使用，但 research 不再以 target 完成。
 
-历史目录已搬到 `zy/codex-lab-state/history-data`，内容未改写；其中绝对路径仍是历史来源记录，不能直接盲目 resume。需离线建立迁移映射，补齐 registry、分析和合同后再由用户显式启动新任务。本次没有启动历史任务。启动命令使用 `/home/ubuntu/zy/codex-agent`；可在 shell 使用 `export PATH=/home/ubuntu/zy:$PATH`，不在主目录保留第二套 Agent。
+历史目录目标是 `runtime-state/history-data`，但原 45 GB 迁移副本当前不可见；不得假设它已成功归档。Trash 中残留 `.trashinfo`，而 CUE-SFDA 项目内仍有历史 `codex-lab` 目录。恢复前需核验有效副本、建立迁移映射，补齐 registry、分析和合同。本次没有启动历史任务。命令入口位于 `/home/ubuntu/zy/codex-agent/bin/codex-agent`。

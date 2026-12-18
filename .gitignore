@@ -1,6 +1,11 @@
 __pycache__/
 .ruff_cache/
 .pytest_cache/
+private-config/
+runtime-state/
+archive-codex-lab.zip
+regression.log
+staged_files.txt
 tmp*/
 regression.log
 staged_files.txt

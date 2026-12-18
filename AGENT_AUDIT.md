@@ -1,6 +1,6 @@
 # Agent source audit
 
-日期：2026-12-17。审计对象为原 `/home/ubuntu/codex-lab` 的真实源码；lab.py 1008 行、agent.py 430 行。它与 CUE-SFDA 历史运行中的嵌套 lab.py 比较一致。嵌套副本属于历史实验，不覆盖、不删。Git baseline 保留改造前源码。
+日期：2026-12-17。审计对象为真实 Agent 源码；lab.py 1008 行、agent.py 430 行。它与 CUE-SFDA 历史运行中的嵌套 lab.py 比较一致。嵌套副本属于历史实验，不覆盖、不删。Git baseline 保留改造前源码。当前仓库和全部 Codex-Lab 专属内容位于 `/home/ubuntu/zy/codex-agent`。
 
 ## 已确认问题与改动
 
@@ -25,11 +25,11 @@
 
 ## 实测与迁移
 
-历史归档：39 个 src 目录、1 个 baseline，迁移后字节数 47,038,116,308（du -sb，含目录元数据）。未删除历史重复快照，因此历史存量不会因新架构立即变小。原系统没有记录复制耗时，不能补造历史耗时。
+本机配置和运行状态同在本仓库目录下的私有忽略目录。最初 45 GB history-data 迁移副本后来在位置复核中缺失；`Trash/info/history-data.trashinfo` 尚存，但配套数据目录不存在。CUE-SFDA 工程中的历史 `codex-lab` 运行目录仍在，约 9 GB，保留原位以避免改写该工程现有 staged 内容。不得将该目录描述为已集中迁移。原系统没有记录复制耗时，不能补造历史耗时。
 
 模拟 6 实验/同版本，见 snapshot_benchmark.json：6 → 1 份；5,400,000 → 912,808 bytes；本机一次测量总耗时约 0.0161 → 0.0448 秒。小文件 hash 扫描成本高于复制时间，不能声称速度全面提升；重复复制字节下降，新存储按版本增长。
 
-原主目录源码、zip、专属配置、代理状态、门锁、邮件队列及 launcher 均迁入 zy。`/data/hilab/codex-lab` 跨文件系统 mv 成功后原路径不再存在；旧 dangling state 指针移除。没有触碰 `/data/hilab` 的其他项目，也没有重新训练。
+原主目录源码、zip、专属配置、代理状态、门锁、邮件队列及 launcher 均迁入统一的 `zy/codex-agent`。私有配置和 runtime-state 被 Git 忽略。CUE-SFDA 项目内含历史运行和既有 staged 文件的 `codex-lab` 子目录未移动，避免改写其现有工作区。没有触碰 `/data/hilab` 的其他项目，也没有重新训练。
 
 ## 边界与后续审核重点
 

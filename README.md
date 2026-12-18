@@ -16,22 +16,22 @@ Codex-Lab 是本地科研流程 Agent。它支持 benchmark、optimization 和 r
 
 ```text
 /home/ubuntu/zy/
-├── codex-agent                 # CLI 入口
-├── codex-lab/                  # Agent 源码与测试
-├── codex-lab-config/           # 私有本机配置
-└── codex-lab-state/            # Agent 状态及迁移后的历史运行
+└── codex-agent/                # 源码、入口、私有配置和运行状态
+    ├── bin/codex-agent         # CLI 入口
+    ├── private-config/         # 私有本机配置（不提交）
+    └── runtime-state/          # Agent 状态及历史运行（不提交）
 ```
 
-推荐将入口加入当前 shell：
+当前 shell 的 `~/.local/bin/codex-agent` 链接指向统一目录内的入口。也可以将入口目录加入 PATH：
 
 ```bash
-export PATH=/home/ubuntu/zy:$PATH
+export PATH=/home/ubuntu/zy/codex-agent/bin:$PATH
 ```
 
 入口固定使用 `/home/ubuntu/anaconda3/bin/python3 -E` 运行
-`/home/ubuntu/zy/codex-lab/agent.py`。默认配置为
-`/home/ubuntu/zy/codex-lab-config/config.yaml`，状态为
-`/home/ubuntu/zy/codex-lab-state/history-data/projects`。
+`/home/ubuntu/zy/codex-agent/agent.py`。默认配置为
+`/home/ubuntu/zy/codex-agent/private-config/config.yaml`，运行状态根目录为
+`/home/ubuntu/zy/codex-agent/runtime-state`。
 
 ## 快速开始
 
@@ -170,9 +170,11 @@ python3 staged_guard.py
 
 ## 历史兼容
 
-历史运行保存在 `/home/ubuntu/zy/codex-lab-state/history-data`，未删除或重新执行。历史
-JSON 内的绝对路径仍保留原始证据，不能直接盲目 resume。恢复前需要建立路径迁移映射、
-补齐 registry 和合同证据，并由用户显式启动。
+历史运行目录仅在完成迁移校验后放入 `runtime-state/history-data`。原来的 45 GB
+history-data 迁移副本在本机位置检查中未能找到；`Trash/info/history-data.trashinfo`
+只剩来源记录，没有对应文件。CUE-SFDA 项目目录中的历史 `codex-lab` 子目录仍保留。
+本仓库不含实验产物。恢复旧运行前需核实其有效副本、建立路径迁移映射并补齐 registry
+和合同证据。
 
 旧匿名 `{}` jobs、可变项目 cwd、固定四项医学指标和 target 即完成不再兼容。医学指标可由
 任务或领域适配器配置，Agent 核心不写死科研领域。

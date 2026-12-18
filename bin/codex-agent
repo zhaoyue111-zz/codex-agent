@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /home/ubuntu/anaconda3/bin/python3 -E /home/ubuntu/zy/codex-agent/agent.py "$@"
