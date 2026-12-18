@@ -170,11 +170,10 @@ python3 staged_guard.py
 
 ## 历史兼容
 
-历史运行目录仅在完成迁移校验后放入 `runtime-state/history-data`。原来的 45 GB
-history-data 迁移副本在本机位置检查中未能找到；`Trash/info/history-data.trashinfo`
-只剩来源记录，没有对应文件。CUE-SFDA 项目目录中的历史 `codex-lab` 子目录仍保留。
-本仓库不含实验产物。恢复旧运行前需核实其有效副本、建立路径迁移映射并补齐 registry
-和合同证据。
+历史运行状态根目录是 `runtime-state`。CUE-SFDA 工程的 9 GB `codex-lab` 运行目录已
+移动到 `runtime-state/legacy-runs/CUE-SFDA-Stage1-codex-lab`，原工程路径保留兼容链接。
+另一个 45 GB `history-data` 迁移副本目前未找到；回收站只剩 `.trashinfo` 来源记录。
+恢复该历史任务前需核实有效副本、建立路径迁移映射并补齐 registry 和合同证据。
 
 旧匿名 `{}` jobs、可变项目 cwd、固定四项医学指标和 target 即完成不再兼容。医学指标可由
 任务或领域适配器配置，Agent 核心不写死科研领域。
