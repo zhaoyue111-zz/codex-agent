@@ -50,6 +50,25 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(eid, eid2)
         self.assertEqual(n2, 2)
 
+    def test_codex_output_schema_is_strict_and_nullable_updates_are_ignored(self):
+        schema = r.read(lab.HERE / "schema.json")
+        self.assertEqual(set(schema["properties"]), set(schema["required"]))
+        updates = schema["properties"]["research_updates"]
+        self.assertEqual(set(updates["properties"]), set(updates["required"]))
+        response = {
+            "analysis": "No persistent note this turn.",
+            "jobs": [],
+            "research_updates": {name: None for name in updates["required"]},
+        }
+        for name, value in response["research_updates"].items():
+            self.assertIn("null", updates["properties"][name]["type"])
+            self.assertIsNone(value)
+        findings = self.root / "findings.md"
+        findings.write_text("existing finding\n")
+        before = findings.read_text()
+        r.apply_updates(self.root, response["research_updates"])
+        self.assertEqual(findings.read_text(), before)
+
     def test_restart_registry(self):
         eid, n = r.Registry(self.root).attempt(self.spec, "rev", "j1")
         r.Registry(self.root).finish(eid, n, {"error": "interrupted"})

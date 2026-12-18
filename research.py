@@ -817,6 +817,8 @@ def apply_updates(root, updates):
     for name, value in updates.items():
         if name not in allowed:
             raise ValueError("unknown research update")
+        if value is None:
+            continue
         if name.endswith(".json"):
             if isinstance(value, str):
                 value = json.loads(value)

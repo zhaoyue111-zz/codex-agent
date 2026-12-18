@@ -1,14 +1,14 @@
 # Test report
 
-2026-12-18 最终复核：所有训练/评估均为模拟 Python fixture，无真实 CUE-SFDA、GPU 模型或数据运行。`python -m pytest -q`：67 passed。
+2026-12-18 最终复核：所有训练/评估均为模拟 Python fixture，无真实 CUE-SFDA、GPU 模型或数据运行。`python -m pytest -q`：68 passed。
 
 静态检查：`ruff check` 覆盖 Agent 调度、研究分析、代理、存储、领域适配器及测试文件，全部通过；`python -m py_compile agent.py lab.py research.py proxy_manager.py flclash_control.py offline.py storage.py analysis_engine.py analyzers/*.py` 通过；`git diff --check` 通过。`config.yaml`、私有旧版配置经默认值兼容处理、`config.research.example.json` 均通过解析和 `lab.validate_config()`。
 
 FlClash 本机只读检查：找到用户手动启动的 `/usr/share/FlClash/FlClash`（PID 1655553）及其 `FlClashCore`（PID 1655651），并确认后者拥有 `127.0.0.1:7890` 监听；systemd Agent unit 为 inactive。由于这是当前人工启动且正在监听的代理，未执行真实 quit/start 往返，避免中断用户代理。因此真实 FlClash 退出、Core 完全退出和下一次真实启动尚未验证；以下生命周期结论来自 stub 自动化测试。
 
-本轮新增 16 项代理、快照、存储、身份、分析及进程组测试。它们覆盖 managed 手动实例接管、shared 保留、dedicated 退出并重启、dedicated 拒绝手动实例及只启动一个 Agent 服务、租约并发、失败/配额释放、scheduler SIGTERM 后 Codex 租约释放、源码版本共享和隔离、未跟踪文件及显式资源、资源越界/超限拒绝、安全 GC 与符号链接保护、attempt 重试和 identity 冲突、K0/K1/K3/K5 共同初始化退化、不同训练长度共同 step 比较、分割 test split 排除、占位报告拒绝、planned/actual 配置导出和 Codex 子进程组清理。
+本轮新增 17 项代理、快照、存储、身份、分析、schema 及进程组测试。它们覆盖 managed 手动实例接管、shared 保留、dedicated 退出并重启、dedicated 拒绝手动实例及只启动一个 Agent 服务、租约并发、失败/配额释放、scheduler SIGTERM 后 Codex 租约释放、源码版本共享和隔离、未跟踪文件及显式资源、资源越界/超限拒绝、安全 GC 与符号链接保护、attempt 重试和 identity 冲突、K0/K1/K3/K5 共同初始化退化、不同训练长度共同 step 比较、分割 test split 排除、占位报告拒绝、planned/actual 配置导出、strict response schema 及 Codex 子进程组清理。
 
-基线回归由原有 51 项扩展至 67 项。包括 CLI、代理 stub、SMTP mock、并发门锁、stop/resume、quota、配置热更新和研究架构测试。
+基线回归由原有 51 项扩展至 68 项。包括 CLI、代理 stub、SMTP mock、并发门锁、stop/resume、quota、配置热更新和研究架构测试。
 
 | 要求 | 覆盖 |
 |---|---|

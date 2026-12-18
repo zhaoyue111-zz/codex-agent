@@ -33,3 +33,4 @@ Breaking changes: anonymous parameter-only jobs require migration; project_cwd n
 - Add the optional segmentation analyzer and simulated K0/K1/K3/K5 coverage, with test-split exclusion from adaptive analysis.
 - Harden report/export checks for placeholder reports, local paths, possible subject identifiers, symlink escapes and oversized artifacts.
 - Retain `exclusive_shutdown` as a compatibility mapping; new deployments use `proxy.mode`.
+- Fix strict Codex response schema: require every declared field and allow null values for unchanged research memory updates.

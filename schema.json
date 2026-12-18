@@ -3,7 +3,8 @@
   "additionalProperties": false,
   "required": [
     "analysis",
-    "jobs"
+    "jobs",
+    "research_updates"
   ],
   "properties": {
     "analysis": {
@@ -18,39 +19,52 @@
     "research_updates": {
       "type": "object",
       "additionalProperties": false,
+      "required": [
+        "findings.md",
+        "failed_approaches.md",
+        "unresolved_questions.md",
+        "next_decisions.md",
+        "hypotheses.json",
+        "completion_evidence.json",
+        "analysis_report.md",
+        "ablation_report.md",
+        "hypothesis_report.md",
+        "failure_report.md",
+        "public_artifacts.json"
+      ],
       "properties": {
         "findings.md": {
-          "type": "string"
+          "type": ["string", "null"]
         },
         "failed_approaches.md": {
-          "type": "string"
+          "type": ["string", "null"]
         },
         "unresolved_questions.md": {
-          "type": "string"
+          "type": ["string", "null"]
         },
         "next_decisions.md": {
-          "type": "string"
+          "type": ["string", "null"]
         },
         "hypotheses.json": {
-          "type": "string"
+          "type": ["string", "null"]
         },
         "completion_evidence.json": {
-          "type": "string"
+          "type": ["string", "null"]
         },
         "analysis_report.md": {
-          "type": "string"
+          "type": ["string", "null"]
         },
         "ablation_report.md": {
-          "type": "string"
+          "type": ["string", "null"]
         },
         "hypothesis_report.md": {
-          "type": "string"
+          "type": ["string", "null"]
         },
         "failure_report.md": {
-          "type": "string"
+          "type": ["string", "null"]
         },
         "public_artifacts.json": {
-          "type": "string"
+          "type": ["string", "null"]
         }
       }
     }

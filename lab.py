@@ -656,7 +656,7 @@ from lab_stop import EarlyStop；实例 stop=EarlyStop()；每轮若 stop.update
 每项 job 包含 method、variant、seed、hypothesis_id、params、dataset_split_hash、initialization_hash、cache_dependencies。
 补充实验须包含 supplemental 对象：question、observations、hypothesis、variables、control、criterion、budget、completion_impact、round、selection_split=validation。
 Research 完成取决于完成合同，不取决于任意指标目标。负结果合法；先诊断共同异常，证据不足时规划有限补充实验。
-实验代码只读，所有配置和输出位于 LAB_DIR。通过 research_updates 返回研究记忆和 completion_evidence.json 的更新，调度器负责写入；不得伪造完成。只有确认报告为聚合内容且不含敏感信息后，才在 public_artifacts.json 中逐项声明 aggregate_only=true、contains_sensitive_data=false。
+实验代码只读，所有配置和输出位于 LAB_DIR。research_updates 的所有 schema 字段都必须返回；本轮不更新的字段设为 null，调度器忽略 null 并负责写入其余更新；不得伪造完成。只有确认报告为聚合内容且不含敏感信息后，才在 public_artifacts.json 中逐项声明 aggregate_only=true、contains_sensitive_data=false。
 返回 analysis 中文分析与方案；jobs 为最多 slots 个不同参数组，每项是 JSON 对象编码的字符串，无参数用 "{{}}"；空数组表示结束。
 当前状态：{json.dumps(context, ensure_ascii=False)}"""
     (folder / "prompt.txt").write_text(prompt)
