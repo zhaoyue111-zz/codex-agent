@@ -621,6 +621,40 @@ class Registry:
             write(p, db)
         return eid, n
 
+    def restore_attempt_paths(self, eid, attempt, owner, output_directory, artifact_directory):
+        """Persist verified paths when replaying a dispatch made by an older Agent."""
+        with lock(self.root):
+            p = paths.internal_path(self.root, "experiment_registry.json")
+            db = read(p, {})
+            row = db.get(eid)
+            if not isinstance(row, dict):
+                raise ValueError(f"dispatch registry entry is missing: {eid}")
+            records = row.get("attempts", [])
+            if not isinstance(records, list) or attempt < 1 or attempt > len(records):
+                raise ValueError(f"dispatch attempt is missing: {eid} attempt-{attempt}")
+            record = records[attempt - 1]
+            if record.get("attempt") != attempt or record.get("owner") != owner:
+                raise ValueError(f"dispatch attempt ownership conflict: {eid} attempt-{attempt}")
+            changed = False
+            for field, value in (
+                ("output_directory", output_directory),
+                ("artifact_directory", artifact_directory),
+            ):
+                existing = record.get(field)
+                if existing and not isinstance(existing, str):
+                    raise ValueError(f"dispatch {field} is invalid for {eid} attempt-{attempt}")
+                existing_path = Path(existing) if existing else None
+                if existing_path is not None and not existing_path.is_absolute():
+                    existing_path = self.root / existing_path
+                if existing_path is not None and existing_path.resolve(strict=False) != Path(value).resolve(strict=False):
+                    raise ValueError(f"dispatch {field} ownership conflict for {eid} attempt-{attempt}")
+                if not existing:
+                    record[field] = str(value)
+                    changed = True
+            if changed:
+                write(p, db)
+            return dict(record)
+
     def finish(self, eid, attempt, result):
         with lock(self.root):
             p = paths.internal_path(self.root, "experiment_registry.json")

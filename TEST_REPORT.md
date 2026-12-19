@@ -44,3 +44,13 @@ FlClash 本机只读检查：找到用户手动启动的 `/usr/share/FlClash/FlC
 新增模拟回归包括：超过 16 KB 的单条 Codex 消息、JSONL 半行和跨块中文、日志轮转/截断/同 inode 更长改写、Codex 结构化最终回复显示 analysis、命令与 stdout/stderr 关联、默认来源分辨；外部数据根与快照库全链路、同项目跨任务快照共享、源码改变产生新 revision；旧任务 dry-run 无写入、锁阻止迁移、stage 与发布后的中断恢复、逐路径校验、owner 合并和不覆盖新 current 指针；结构化 job 纠错不派发、research_updates 原子更新、上下文预算与证据路径、混合/旧式 session rollover；监督 STOP/锁/故障指纹/网络与额度等待、隔离维护补丁失败暂停，以及维护补丁不改科研评价模块、不删除旧测试断言的检查；还有已有并发、GPU 门控、代理 stub、stop/resume、不可变快照、完成合同与发布白名单回归。
 
 实际执行 `bin/codex-agent doctor`，只读检查通过，发现本机 `codex-cli 0.177.3` 并成功读取 `--version`、`exec --help`、`exec resume --help`。未执行 doctor 的 `--smoke`，没有真实 Codex 模型调用、GPU 训练或评估、科研数据运行、历史迁移或真实代理生命周期切换。模拟测试不能替代这些真实运行验收。
+
+## 2026-12-19 a69c03a 兼容性定向修复
+
+先新增并确认两项回归按旧实现失败：旧 Registry attempt 缺少输出路径时在恢复中触发 `KeyError`；迁移后的默认日志视图漏掉仍位于任务根目录的 `round-*/job-*/train.log`。修复后 `python3 -m pytest -q`：**137 passed, 6 subtests passed in 42.78s**。`python3 -m py_compile agent.py lab.py research.py test_migration.py test_focused_regressions.py` 与 `git diff --check` 通过。
+
+功能失败：无。环境依赖失败：无。
+
+兼容回归覆盖旧 dispatch journal 重放、从实际 job 路径补齐旧 Registry 并持久化、重复恢复不增加 attempt 且保留已有输出；迁移后根目录与 `.internal` 的 scheduler、worker、train、evaluate、Codex 日志可由默认视图、来源筛选、raw 和 follow 读取，物理文件别名只显示一次。现有 focused 回归还覆盖同名/slug/长名称实验路径隔离、改显示名后的 attempt 路径、新布局完整模拟结题、递归 strict schema、prompt 最终预算、不可恢复故障首次暂停、raw 长输出和 reader 清理。
+
+真实科研训练/评估、真实 Codex 调用、真实历史任务迁移以及真实代理生命周期均未执行；本轮迁移和任务恢复验证只使用临时模拟目录与模拟输出。

@@ -981,7 +981,7 @@ def batch(root, state, config, jobs):
             fcntl.flock(dispatch_lock, fcntl.LOCK_UN)
 
 
-def _claim_experiment_directory(path, owner):
+def _claim_experiment_directory(path, owner, *, legacy_job=None, verified_legacy_path=False):
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
     metadata = path / ".internal" / "owner.json"
@@ -992,8 +992,138 @@ def _claim_experiment_directory(path, owner):
             raise ValueError(f"experiment directory belongs to another identity: {path}")
         return
     if any(item.name != ".internal" for item in path.iterdir()):
-        raise ValueError(f"unclaimed experiment directory is not empty: {path}")
+        if not verified_legacy_path or not isinstance(legacy_job, dict):
+            raise ValueError(f"unclaimed experiment directory is not empty: {path}")
+        output = Path(legacy_job.get("output_directory", "")).resolve(strict=False)
+        artifact = Path(legacy_job.get("artifact_directory", "")).resolve(strict=False)
+        if path.resolve(strict=False) not in (output, artifact):
+            raise ValueError(f"legacy dispatch does not own experiment directory: {path}")
+        output_job = research.read(path / "job.json", {})
+        if output_job and (
+            output_job.get("experiment_id") != owner["experiment_id"]
+            or output_job.get("attempt") != owner["attempt"]
+            or output_job.get("identity_hash") not in (None, owner["identity_hash"])
+        ):
+            raise ValueError(f"legacy output belongs to another experiment: {path}")
     write(metadata, owner)
+
+
+def _attempt_record_path_values(record, field):
+    values = []
+    value = record.get(field)
+    if isinstance(value, str) and value:
+        values.append(("registry", value))
+    result = record.get("result")
+    if isinstance(result, dict):
+        value = result.get(field)
+        if isinstance(value, str) and value:
+            values.append(("result", value))
+        for nested_name in ("job", "result", "metadata"):
+            nested = result.get(nested_name)
+            if isinstance(nested, dict):
+                value = nested.get(field)
+                if isinstance(value, str) and value:
+                    values.append((f"result.{nested_name}", value))
+    return values
+
+
+def _resolve_attempt_paths(root, folder, row, record, eid, attempt, existing_job):
+    root = Path(root).resolve()
+    output_root = root / "experiments"
+    artifact_root = root / "reports" / "experiments"
+    trusted_job = None
+    if existing_job is not None:
+        if (
+            not isinstance(existing_job, dict)
+            or existing_job.get("experiment_id") != eid
+            or existing_job.get("attempt") != attempt
+        ):
+            raise ValueError(f"legacy dispatch folder ownership conflict: {folder}")
+        for field in ("output_directory", "artifact_directory"):
+            if field in existing_job and not isinstance(existing_job[field], str):
+                raise ValueError(f"legacy dispatch {field} is invalid in {folder / 'job.json'}")
+        trusted_job = existing_job
+
+    def normalize(field, value):
+        candidate = Path(value).expanduser()
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        resolved = candidate.resolve(strict=False)
+        if not resolved.is_relative_to(root):
+            raise ValueError(f"legacy dispatch {field} escapes task directory: {candidate}")
+        return resolved
+
+    resolved_values = {}
+    verified_paths = {}
+    for field in ("output_directory", "artifact_directory"):
+        evidence = []
+        if trusted_job and isinstance(trusted_job.get(field), str):
+            evidence.append(("job.json", trusted_job[field]))
+        evidence.extend(_attempt_record_path_values(record, field))
+        normalized = [(source, normalize(field, value)) for source, value in evidence]
+        distinct = {path for _, path in normalized}
+        if len(distinct) > 1:
+            detail = ", ".join(f"{source}={path}" for source, path in normalized)
+            raise ValueError(f"legacy dispatch {field} ownership conflict for {eid} attempt-{attempt}: {detail}")
+        resolved_values[field] = next(iter(distinct), None)
+        verified_paths[field] = bool(normalized)
+
+    identity_hash = row.get("identity_hash")
+    readable = research.slug(
+        record.get("display_name") or row.get("display_name") or eid
+    )[:48].rstrip("-") or "experiment"
+    directory_name = f"{readable}--{str(identity_hash or '')[:16]}"
+    attempt_name = f"attempt-{attempt:03d}"
+
+    # Older registries did not persist paths. Reuse a legacy or identity-based path
+    # only when it already contains output; otherwise choose the current stable path.
+    if resolved_values["output_directory"] is None or resolved_values["artifact_directory"] is None:
+        labels = []
+        for label in [record.get("display_name"), row.get("display_name"), *row.get("display_names", [])]:
+            if isinstance(label, str) and label:
+                name = research.slug(label)
+                if name not in labels:
+                    labels.append(name)
+        directory_names = []
+        for label in labels:
+            for name in (label, f"{label[:48].rstrip('-')}--{str(identity_hash or '')[:16]}"):
+                if name not in directory_names:
+                    directory_names.append(name)
+        if directory_name not in directory_names:
+            directory_names.append(directory_name)
+        for field, base in (("output_directory", output_root), ("artifact_directory", artifact_root)):
+            if resolved_values[field] is not None:
+                continue
+            candidates = [base / name / attempt_name for name in directory_names]
+            if field == "artifact_directory":
+                result_directory = row.get("result_directory")
+                if isinstance(result_directory, str) and result_directory:
+                    legacy_base = Path(result_directory)
+                    if not legacy_base.is_absolute():
+                        legacy_base = root / legacy_base
+                    candidates += [legacy_base / f"attempt-{attempt:03d}", legacy_base / f"attempt-{attempt}"]
+            existing = [candidate.resolve(strict=False) for candidate in candidates if candidate.is_dir()]
+            unique_existing = list(dict.fromkeys(existing))
+            if len(unique_existing) > 1:
+                raise ValueError(f"legacy dispatch has multiple candidate {field} directories for {eid} attempt-{attempt}: {unique_existing}")
+            if unique_existing:
+                resolved_values[field] = unique_existing[0]
+
+    if resolved_values["output_directory"] is None and resolved_values["artifact_directory"] is not None:
+        resolved_values["output_directory"] = output_root / resolved_values["artifact_directory"].parent.name / attempt_name
+    if resolved_values["artifact_directory"] is None and resolved_values["output_directory"] is not None:
+        resolved_values["artifact_directory"] = artifact_root / resolved_values["output_directory"].parent.name / attempt_name
+    if resolved_values["output_directory"] is None:
+        resolved_values["output_directory"] = output_root / directory_name / attempt_name
+    if resolved_values["artifact_directory"] is None:
+        resolved_values["artifact_directory"] = artifact_root / directory_name / attempt_name
+
+    return (
+        normalize("output_directory", resolved_values["output_directory"]),
+        normalize("artifact_directory", resolved_values["artifact_directory"]),
+        trusted_job,
+        verified_paths,
+    )
 
 
 def _batch_locked(root, state, config, jobs):
@@ -1075,18 +1205,20 @@ def _batch_locked(root, state, config, jobs):
         )
         registry_row = research.read(paths.internal_path(root, "experiment_registry.json"))[eid]
         attempt_record = registry_row["attempts"][attempt - 1]
-        output = Path(attempt_record["output_directory"])
-        artifact = Path(attempt_record["artifact_directory"])
+        existing_job = research.read(folder / "job.json")
+        output, artifact, trusted_legacy_job, verified_paths = _resolve_attempt_paths(
+            root, folder, registry_row, attempt_record, eid, attempt, existing_job
+        )
+        if trusted_legacy_job is not None:
+            trusted_legacy_job = dict(trusted_legacy_job)
+            trusted_legacy_job.setdefault("output_directory", str(output))
+            trusted_legacy_job.setdefault("artifact_directory", str(artifact))
         ownership = {
             "experiment_id": eid,
             "identity_hash": registry_row["identity_hash"],
             "attempt": attempt,
             "owner": str(folder),
         }
-        _claim_experiment_directory(output, ownership)
-        _claim_experiment_directory(artifact, ownership)
-        for dependency in spec.get("cache_dependencies", []):
-            research.cache_acquire(root, dependency, str(folder), spec)
         job = {
             "params": spec.get("params", {}),
             "gpu": config["gpus"][index],
@@ -1097,15 +1229,34 @@ def _batch_locked(root, state, config, jobs):
             "output_directory": str(output),
             "artifact_directory": str(artifact),
         }
-        existing_job = research.read(folder / "job.json")
         if existing_job is not None and (
             existing_job.get("experiment_id") != eid
             or existing_job.get("attempt") != attempt
-            or existing_job.get("output_directory") != str(output)
         ):
             raise ValueError(f"dispatch folder is already owned by another experiment: {folder}")
+        _claim_experiment_directory(
+            output, ownership, legacy_job=trusted_legacy_job,
+            verified_legacy_path=verified_paths["output_directory"],
+        )
+        _claim_experiment_directory(
+            artifact, ownership, legacy_job=trusted_legacy_job,
+            verified_legacy_path=verified_paths["artifact_directory"],
+        )
+        attempt_record = research.Registry(root).restore_attempt_paths(
+            eid, attempt, str(folder), output, artifact
+        )
+        for dependency in spec.get("cache_dependencies", []):
+            research.cache_acquire(root, dependency, str(folder), spec)
         if existing_job is None:
             write(folder / "job.json", job)
+        else:
+            changed_job = False
+            for field, value in job.items():
+                if field not in existing_job:
+                    existing_job[field] = value
+                    changed_job = True
+            if changed_job:
+                write(folder / "job.json", existing_job)
         output_job = {
                 "params": spec.get("params", {}),
                 "experiment_id": eid,

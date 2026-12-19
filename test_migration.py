@@ -1,4 +1,6 @@
 import json
+import contextlib
+import io
 from pathlib import Path
 import tempfile
 import threading
@@ -10,6 +12,7 @@ import migration
 import paths
 import research
 import lab
+import agent
 
 
 class MigrationTests(unittest.TestCase):
@@ -86,6 +89,76 @@ class MigrationTests(unittest.TestCase):
         index = research.read(target.parents[2] / "code-versions" / "index.json", {})
         owners = index[revision]["owners"]
         self.assertIn(str(target / "round-001/job-0/src"), owners)
+
+    def test_migration_keeps_and_exposes_legacy_logs_without_duplicates(self):
+        job_folder = self.run / "round-001" / "job-0"
+        call_folder = self.run / "round-001" / "call-001"
+        call_folder.mkdir(parents=True)
+        lab.write(self.run / "state.json", {
+            "phase": "paused", "round": 1, "searches": 1, "repairs": 0,
+            "folders": [str(job_folder), str(call_folder)], "history": [],
+        })
+        (self.run / "scheduler.log").write_text("phase=ready legacy_scheduler_marker\n")
+        (job_folder / "train.log").write_text("legacy_train_marker\n")
+        (job_folder / "evaluate.log").write_text("legacy_evaluate_marker\n")
+        (job_folder / "worker.log").write_text("legacy_worker_marker\n")
+        event = {
+            "type": "item.completed", "thread_id": "legacy-session",
+            "item": {"type": "agent_message", "text": "legacy_codex_marker"},
+        }
+        (call_folder / "events.jsonl").write_text(json.dumps(event) + "\n")
+
+        target = migration.execute(migration.plan(self.run))
+        migrated_job = target / "round-001" / "job-0"
+        migrated_call = target / "round-001" / "call-001"
+        self.assertTrue((migrated_job / "train.log").is_file())
+        self.assertTrue((migrated_call / "events.jsonl").is_file())
+        # Two registered paths can be hard links to the same underlying log.
+        (migrated_job / "worker.stderr.log").hardlink_to(migrated_job / "worker.log")
+
+        def read_logs(**options):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                agent.logs(target, color="never", **options)
+            return output.getvalue()
+
+        default_view = read_logs()
+        for marker in (
+            "legacy_scheduler_marker", "legacy_train_marker", "legacy_evaluate_marker",
+            "legacy_worker_marker", "legacy_codex_marker",
+        ):
+            self.assertEqual(default_view.count(marker), 1, marker)
+        self.assertEqual(len([line for line in default_view.splitlines() if "events.jsonl" in line]), 1)
+
+        for source, marker in (
+            ("scheduler", "legacy_scheduler_marker"),
+            ("train", "legacy_train_marker"),
+            ("evaluate", "legacy_evaluate_marker"),
+            ("worker", "legacy_worker_marker"),
+            ("codex", "legacy_codex_marker"),
+        ):
+            self.assertIn(marker, read_logs(source=source))
+        self.assertIn("legacy_codex_marker", read_logs(source="codex", raw=True))
+
+        appended = False
+        sleeps = 0
+
+        def append_then_interrupt(_seconds):
+            nonlocal appended, sleeps
+            sleeps += 1
+            if not appended:
+                with (migrated_job / "train.log").open("a") as stream:
+                    stream.write("legacy_follow_append_marker\n")
+                appended = True
+                return
+            raise KeyboardInterrupt
+
+        follow_output = io.StringIO()
+        with patch("agent.time.sleep", side_effect=append_then_interrupt):
+            with contextlib.redirect_stdout(follow_output), self.assertRaises(KeyboardInterrupt):
+                agent.logs(target, True, source="train", color="never")
+        self.assertIn("legacy_train_marker", follow_output.getvalue())
+        self.assertIn("legacy_follow_append_marker", follow_output.getvalue())
 
     def test_execute_rechecks_activity_after_plan_before_publishing(self):
         scheduler_lock = paths.internal_path(self.run, "scheduler.lock")

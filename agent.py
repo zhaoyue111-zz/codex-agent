@@ -357,23 +357,137 @@ def status(root):
 
 
 def _log_sources(root, source):
+    root = Path(root).resolve()
     internal = paths.internal_dir(root)
+    scan_roots = []
+    for directory in (internal, root):
+        resolved = Path(directory).resolve(strict=False)
+        if resolved not in scan_roots:
+            scan_roots.append(resolved)
+    jobs = set()
+    calls = set()
+
+    def contained(path):
+        resolved = Path(path).resolve(strict=False)
+        return resolved if resolved.is_relative_to(root) else None
+
+    def register(directory):
+        if not isinstance(directory, (str, os.PathLike)) or not directory:
+            return
+        path = Path(directory).expanduser()
+        if not path.is_absolute():
+            path = root / path
+        path = path.resolve(strict=False)
+        if not path.is_relative_to(root):
+            return
+        if path.name.startswith("job-"):
+            jobs.add(path)
+        elif path.name.startswith("call-"):
+            calls.add(path)
+
+    for directory in scan_roots:
+        for path in directory.glob("round-*/job-*"):
+            resolved = contained(path)
+            if path.is_dir() and resolved is not None:
+                jobs.add(resolved)
+        for pattern in ("call-*", "round-*/call-*"):
+            for path in directory.glob(pattern):
+                resolved = contained(path)
+                if path.is_dir() and resolved is not None:
+                    calls.add(resolved)
+
+    try:
+        state = research.read(paths.internal_path(root, "state.json"), {}) or {}
+    except (OSError, ValueError, TypeError):
+        state = {}
+    if isinstance(state, dict):
+        for folder in state.get("folders", []) if isinstance(state.get("folders", []), list) else []:
+            register(folder)
+    try:
+        dispatch = research.read(paths.internal_path(root, "dispatch.json"), {}) or {}
+    except (OSError, ValueError, TypeError):
+        dispatch = {}
+    if isinstance(dispatch, dict):
+        base = dispatch.get("base")
+        if isinstance(base, str) and base:
+            base_path = Path(base).expanduser()
+            if not base_path.is_absolute():
+                base_path = root / base_path
+            base_path = base_path.resolve(strict=False)
+            if base_path.is_relative_to(root) and base_path.is_dir():
+                for path in base_path.glob("job-*"):
+                    resolved = contained(path)
+                    if path.is_dir() and resolved is not None:
+                        jobs.add(resolved)
+                for path in base_path.glob("call-*"):
+                    resolved = contained(path)
+                    if path.is_dir() and resolved is not None:
+                        calls.add(resolved)
+    try:
+        registry = research.read(paths.internal_path(root, "experiment_registry.json"), {}) or {}
+    except (OSError, ValueError, TypeError):
+        registry = {}
+    if isinstance(registry, dict):
+        for row in registry.values():
+            if not isinstance(row, dict):
+                continue
+            attempts = row.get("attempts", [])
+            for attempt in attempts if isinstance(attempts, list) else []:
+                if not isinstance(attempt, dict):
+                    continue
+                register(attempt.get("owner"))
+                result = attempt.get("result")
+                if isinstance(result, dict):
+                    register(result.get("dir"))
+                    nested_job = result.get("job")
+                    if isinstance(nested_job, dict):
+                        register(nested_job.get("dir"))
+
+    def files(directories, *names):
+        found = set()
+        for directory in directories:
+            for name in names:
+                path = directory / name
+                if path.is_file():
+                    resolved = contained(path)
+                    if resolved is not None:
+                        found.add(resolved)
+        return sorted(found, key=lambda item: item.as_posix())
+
+    scheduler = []
+    for name in ("scheduler.log", "scheduler.stderr.log", "supervisor.log", "supervisor.stderr.log"):
+        for directory in (internal, root):
+            candidate = Path(directory) / name
+            if candidate.is_file():
+                resolved = contained(candidate)
+                if resolved is not None:
+                    scheduler.append(resolved)
     groups = {
-        "scheduler": [paths.internal_path(root, "scheduler.log"), paths.internal_path(root, "scheduler.stderr.log"), paths.internal_path(root, "supervisor.log"), paths.internal_path(root, "supervisor.stderr.log")],
-        "worker": sorted(internal.glob("round-*/job-*/worker.log")) + sorted(internal.glob("round-*/job-*/worker.stderr.log")),
-        "codex": sorted(internal.glob("call-*/events.jsonl")) + sorted(internal.glob("call-*/stderr.log")),
-        "train": sorted(internal.glob("round-*/job-*/train.log")) + sorted(internal.glob("round-*/job-*/train.stderr.log")),
-        "evaluate": sorted(internal.glob("round-*/job-*/evaluate.log")) + sorted(internal.glob("round-*/job-*/evaluate.stderr.log")),
+        "scheduler": scheduler,
+        "worker": files(jobs, "worker.log", "worker.stderr.log"),
+        "codex": files(calls, "events.jsonl", "stderr.log"),
+        "train": files(jobs, "train.log", "train.stderr.log"),
+        "evaluate": files(jobs, "evaluate.log", "evaluate.stderr.log"),
     }
     if source == "all":
         selected = ["scheduler", "codex", "worker", "train", "evaluate"]
     else:
         selected = [source]
     sources = []
+    identities = set()
     for name in selected:
         for path in groups[name]:
-            if path.is_file():
-                sources.append((name, path))
+            if not path.is_file():
+                continue
+            try:
+                stat = path.stat()
+                identity = ("inode", stat.st_dev, stat.st_ino)
+            except OSError:
+                identity = ("path", path.resolve(strict=False))
+            if identity in identities:
+                continue
+            identities.add(identity)
+            sources.append((name, path))
     return sources
 
 
