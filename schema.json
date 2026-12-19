@@ -8,12 +8,175 @@
   ],
   "properties": {
     "analysis": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
     "jobs": {
       "type": "array",
       "items": {
-        "type": "string"
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "method",
+          "variant",
+          "seed",
+          "hypothesis_id",
+          "params",
+          "dataset_split_hash",
+          "initialization_hash",
+          "cache_dependencies",
+          "supplemental",
+          "analyzer",
+          "domain_analyzer",
+          "display_name"
+        ],
+        "properties": {
+          "method": {
+            "type": "string",
+            "minLength": 1
+          },
+          "variant": {
+            "type": "string",
+            "minLength": 1
+          },
+          "seed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "hypothesis_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "params": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "dataset_split_hash": {
+            "type": "string",
+            "minLength": 1
+          },
+          "initialization_hash": {
+            "type": "string",
+            "minLength": 1
+          },
+          "cache_dependencies": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "checkpoint_hash",
+                "dataset_split_hash",
+                "method_config_hash",
+                "sha256",
+                "path"
+              ],
+              "properties": {
+                "checkpoint_hash": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "dataset_split_hash": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "method_config_hash": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "sha256": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "path": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          },
+          "supplemental": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "required": [
+              "question",
+              "observations",
+              "hypothesis",
+              "variables",
+              "control",
+              "criterion",
+              "budget",
+              "completion_impact",
+              "round",
+              "selection_split"
+            ],
+            "properties": {
+              "question": {
+                "type": "string",
+                "minLength": 1
+              },
+              "observations": {
+                "type": "string",
+                "minLength": 1
+              },
+              "hypothesis": {
+                "type": "string",
+                "minLength": 1
+              },
+              "variables": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "control": {
+                "type": "string",
+                "minLength": 1
+              },
+              "criterion": {
+                "type": "string",
+                "minLength": 1
+              },
+              "budget": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "completion_impact": {
+                "type": "string",
+                "minLength": 1
+              },
+              "round": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "selection_split": {
+                "const": "validation"
+              }
+            }
+          },
+          "analyzer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "domain_analyzer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1
+          }
+        }
       }
     },
     "research_updates": {
@@ -34,37 +197,96 @@
       ],
       "properties": {
         "findings.md": {
-          "type": ["string", "null"]
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "failed_approaches.md": {
-          "type": ["string", "null"]
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "unresolved_questions.md": {
-          "type": ["string", "null"]
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "next_decisions.md": {
-          "type": ["string", "null"]
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "hypotheses.json": {
-          "type": ["string", "null"]
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": true
+          }
         },
         "completion_evidence.json": {
-          "type": ["string", "null"]
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         },
         "analysis_report.md": {
-          "type": ["string", "null"]
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "ablation_report.md": {
-          "type": ["string", "null"]
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "hypothesis_report.md": {
-          "type": ["string", "null"]
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "failure_report.md": {
-          "type": ["string", "null"]
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "public_artifacts.json": {
-          "type": ["string", "null"]
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "aggregate_only",
+              "contains_sensitive_data"
+            ],
+            "properties": {
+              "aggregate_only": {
+                "const": true
+              },
+              "contains_sensitive_data": {
+                "const": false
+              }
+            }
+          }
         }
       }
     }

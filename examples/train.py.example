@@ -1,0 +1,31 @@
+"""Illustrative generated train.py contract; replace the marked calls with a real trainer."""
+
+import json
+import os
+from pathlib import Path
+
+
+LAB_DIR = Path(os.environ["LAB_DIR"]).resolve()
+LAB_DIR.mkdir(parents=True, exist_ok=True)
+job = json.loads((LAB_DIR / "job.json").read_text())
+params = job["params"]
+
+# Run the selected training procedure here. Save checkpoints and logs under
+# LAB_DIR; the process cwd is the immutable code snapshot, not this output dir.
+checkpoint = LAB_DIR / "best.ckpt"
+# save_checkpoint(model, checkpoint)
+
+# Populate these values from the completed run. Never fabricate a curve or hash.
+analysis = {
+    "actual_config": {},
+    "curve": [],
+    "validation": {},
+    "checkpoints": {},
+    "sample_metrics": [],
+    "actual_budget": {},
+    "diagnostics": {},
+}
+if analysis["actual_config"]:
+    (LAB_DIR / "analysis.json").write_text(
+        json.dumps(analysis, ensure_ascii=False, indent=2) + "\n"
+    )

@@ -9,7 +9,7 @@ import lab
 
 class ResearchTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+        self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.project = self.root / "project"
@@ -258,7 +258,11 @@ class ResearchTests(unittest.TestCase):
         config.update(project=str(self.project), metric="score", min_free_gib=0)
         run = self.root / "run"
         run.mkdir()
-        (self.project / "train.py").write_text("pass\n")
+        (self.project / "train.py").write_text(
+            "import os\nfrom pathlib import Path\n"
+            "output = Path(os.environ['LAB_DIR']).resolve()\n"
+            "(output / 'train-marker.txt').write_text(str(Path.cwd().resolve()))\n"
+        )
         data = dict(
             actual_config=dict(self.spec, learning_rate=0.1, training_budget=2),
             curve=[
@@ -273,7 +277,9 @@ class ResearchTests(unittest.TestCase):
             diagnostics={},
         )
         (self.project / "evaluate.py").write_text(
-            'import os,json\nfrom pathlib import Path\np=Path(os.environ["LAB_DIR"])\n(p/"analysis.json").write_text('
+            'import os,json\nfrom pathlib import Path\np=Path(os.environ["LAB_DIR"]).resolve()\n'
+            '(p/"evaluate-marker.txt").write_text(str(Path.cwd().resolve()))\n'
+            '(p/"analysis.json").write_text('
             + repr(json.dumps(data))
             + ')\n(p/"validation.json").write_text(json.dumps(dict(score=1)))\n'
         )
@@ -285,8 +291,16 @@ class ResearchTests(unittest.TestCase):
         with (run / "gate").open("w") as gate:
             results = lab.barrier(run, [folder], gate)
         self.assertNotIn("error", results[0], results[0])
+        job = r.read(folder / "job.json")
+        output = Path(job["output_directory"])
+        snapshot_source = (folder / "src").resolve()
+        self.assertTrue((output / "train-marker.txt").is_file())
+        self.assertTrue((output / "evaluate-marker.txt").is_file())
+        self.assertEqual(Path((output / "train-marker.txt").read_text()), snapshot_source)
+        self.assertEqual(Path((output / "evaluate-marker.txt").read_text()), snapshot_source)
+        self.assertFalse((snapshot_source / "train-marker.txt").exists())
         self.assertEqual(results[0]["research_review"]["post_initialization_peak"], 0.9)
-        exported = run / "artifacts/project/research/K0_A_seed42/attempt-1"
+        exported = run / "reports/experiments/k0-a-seed-42/attempt-001"
         self.assertTrue((exported / "curve.json").exists())
         exported_config = r.read(exported / "experiment_config.json")
         self.assertEqual(exported_config["planned"]["method"], "K0")
@@ -319,10 +333,30 @@ class ResearchTests(unittest.TestCase):
     def test_complete_negative_contract(self):
         reg = r.Registry(self.root)
         eid, n = reg.attempt(self.spec, "rev", "j")
-        reg.finish(eid, n, {"error": "simulated"})
+        execution_root = self.root / "simulated-execution"
+        execution_root.mkdir()
+        validation_path = execution_root / "validation.json"
+        validation_path.write_text('{"score": 0.0}\n')
+        evidence_file = execution_root / "execution_evidence.json"
+        proof = {
+            "formal_training_completed": True,
+            "optimizer_updates": 1,
+            "optimizer_update_evidenced": True,
+            "independent_evaluation_completed": True,
+            "stage_codes": {"train": 0, "evaluate": 0},
+            "stages": ["train", "evaluate"],
+            "validation_path": str(validation_path),
+            "evidence_file": str(evidence_file),
+        }
+        evidence_file.write_text(json.dumps(proof))
+        reg.finish(eid, n, {
+            "validation": {"score": 0.0},
+            "research_review": {"missing": [], "unresolved": [], "execution_evidence": proof},
+        })
         out = self.root / "out"
         out.mkdir()
-        r.export(out, self.root / "artifacts/project/research" / eid / "attempt-1", self.spec, "rev")
+        result_directory = Path(r.read(self.root / "experiment_registry.json")[eid]["result_directory"])
+        r.export(out, result_directory / "attempt-001", self.spec, "rev")
         (self.root / "evidence.md").write_text(
             "Failure evidence: no supported positive result."
         )

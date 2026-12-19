@@ -1,199 +1,148 @@
-# Codex-Lab Research Agent
+# Codex Agent for research tasks
 
-Codex-Lab 是本地科研流程 Agent。它支持 benchmark、optimization 和 research
-三类任务，使用不可变代码版本、持久实验登记、证据驱动的完成合同和白名单产物导出。
+This repository contains the Agent implementation and CLI. Research project files stay in their existing checkout. New Agent runtime data, experiment output, and immutable source snapshots are stored outside this source tree.
 
-完整设计、审计边界和迁移细节见：
+## Installation and paths
 
-- [AGENT_ARCHITECTURE.md](AGENT_ARCHITECTURE.md)
-- [AGENT_AUDIT.md](AGENT_AUDIT.md)
-- [TEST_REPORT.md](TEST_REPORT.md)
-- [CHANGELOG.md](CHANGELOG.md)
-
-## 本机布局
-
-所有 Agent 内容均位于 `/home/ubuntu/zy`：
-
-```text
-/home/ubuntu/zy/
-└── codex-agent/                # 源码、入口、私有配置和运行状态
-    ├── bin/codex-agent         # CLI 入口
-    ├── private-config/         # 私有本机配置（不提交）
-    └── runtime-state/          # Agent 状态及历史运行（不提交）
-```
-
-当前 shell 的 `~/.local/bin/codex-agent` 链接指向统一目录内的入口。也可以将入口目录加入 PATH：
+The launcher resolves its own installed path and uses `python3` from `PATH`:
 
 ```bash
-export PATH=/home/ubuntu/zy/codex-agent/bin:$PATH
+python3 -m pip install -r requirements.txt
+export PATH="/path/to/codex-agent/bin:$PATH"
+codex-agent doctor
 ```
 
-入口固定使用 `/home/ubuntu/anaconda3/bin/python3 -E` 运行
-`/home/ubuntu/zy/codex-agent/agent.py`。默认配置为
-`/home/ubuntu/zy/codex-agent/private-config/config.yaml`，运行状态根目录为
-`/home/ubuntu/zy/codex-agent/runtime-state`。
+The default configuration is `${XDG_CONFIG_HOME:-~/.config}/codex-agent/config.yaml`. An older `private-config/config.yaml` is still read as a compatibility fallback. Set `CODEX_AGENT_CONFIG_DIR` to choose another private configuration directory.
 
-## 快速开始
+On this machine the default external data root is `/home/ubuntu/zy/codex-agent-data`. Elsewhere it resolves to `~/zy/codex-agent-data`. Set `CODEX_AGENT_DATA_DIR` to select a different writable location. The resolver in [paths.py](paths.py) owns source, config, data, project, run, and snapshot paths.
 
-在可信科研项目根目录操作：
+## Quick start
+
+Run these commands from a research project directory that contains `task.md`, `train.py`, and `evaluate.py`:
 
 ```bash
-codex-agent init
-# 编辑 task.md 和 codex-agent.yaml
-codex-agent start
-codex-agent status
-codex-agent logs
-codex-agent stop
-codex-agent resume
-codex-agent list
+codex-agent doctor                         # read-only installation check
+codex-agent init                           # create task.md if missing
+codex-agent start --project "$PWD" --task task.md
+codex-agent status --project "$PWD"
 codex-agent experiments
-codex-agent experiments show K3_R5_ABC_seed42
-codex-agent experiments compare K0_A_seed42 K3_R5_ABC_seed42
-codex-agent storage status
-codex-agent storage inspect
-codex-agent storage gc --dry-run
+codex-agent experiments show MockMethod_ReadableVariant_seed7
+codex-agent logs --tail 100 --color never
+codex-agent logs -f --source codex
+codex-agent resume --project "$PWD"
+codex-agent stop --project "$PWD"
 ```
 
-`start` 会冻结 task.md 和项目规则，并在派发实验时生成内容寻址的只读源码版本。
-同一源码版本的多个实验共享一个物化目录。源码、运行输出、共享权重/缓存和 Agent
-状态彼此分离。
+`doctor` checks paths, config parsing, Codex version and the actual supported `exec`/`exec resume` flags. It does not call a model, start training, or change a proxy. `codex-agent doctor --smoke` is a separate, explicit real Codex call and was not run for this change.
 
-可从 [config.research.example.json](config.research.example.json) 开始配置。核心字段：
+## Data layout
 
-```json
-{
-  "task_type": "research",
-  "metric": "score",
-  "mode": "max",
-  "max_rounds": 3,
-  "max_searches": 6,
-  "project_slug": "cue-sfda",
-  "task_slug": "cross-instance-reference",
-  "experiment_matrix": ["K0_A_seed42", "K1_AB_seed42"],
-  "snapshot_include": [
-    {"path": "configs/template.conf", "max_bytes": 65536}
-  ],
-  "proxy": {
-    "enabled": true,
-    "mode": "managed",
-    "url": "http://127.0.0.1:7890",
-    "close_after_codex": true,
-    "restart_for_next_codex": true
-  }
-}
-```
-
-Research 模式不使用任意 target 判断科研任务完成。Optimization 模式允许 target
-停止搜索，但仍须满足科研交付合同。Benchmark 模式只运行预定义矩阵。
-
-项目级 `codex-agent.yaml` 只能覆盖调度器允许的字段，例如：
-
-```yaml
-task_type: research
-model: gpt-6-sol
-reasoning_effort: medium
-gpus: [0, 1]
-max_rounds: 3
-max_searches: 6
-metric: score
-mode: max
-min_free_gib: 10
-stages: [train, evaluate]
-require_checkpoint: true
-snapshot_exclude: [generated, local_secrets]
-snapshot_include:
-  - path: configs/template.conf
-    max_bytes: 65536
-```
-
-## 实验规范
-
-每个 job 是编码后的 JSON 对象，必须明确科研身份：
-
-```json
-{
-  "method": "K3",
-  "variant": "R5_ABC",
-  "seed": 42,
-  "hypothesis_id": "H3",
-  "params": {"learning_rate": 0.001, "training_budget": 100},
-  "dataset_split_hash": "sha256-of-split",
-  "initialization_hash": "sha256-of-checkpoint",
-  "cache_dependencies": []
-}
-```
-
-科研目录名为 `project_slug/task_slug/K3_R5_ABC_seed42/attempt-N`。相同 identity
-失败后重试写入新的 attempt；方法、参数、代码或来源变化不得静默覆盖成功记录。
-
-训练/评估入口运行于只读代码版本。环境变量：
-
-- `LAB_DIR`：当前 `runs/<project_slug>/<task_slug>/<experiment_id>/attempt-N` 输出目录。
-- `LAB_STATE_DIR`：仅供 Agent 内部恢复定位。
-- `LAB_CODE_REVISION`：内容寻址代码版本。
-- `LAB_METRIC`、`LAB_MODE`：任务定义的指标与方向。
-
-入口必须将指标写入 `validation.json`，并提供 `analysis.json`。统一接口包括实际配置、
-完整曲线、验证指标、最佳/最终 checkpoint 的路径与 hash、逐样本指标、实际预算和任务
-诊断信息。详细 schema 和示例见架构文档。
-
-## 完成合同
-
-任务只有在以下内容都有可验证证据时才进入 done：实验矩阵、必要评估、消融、失败分析、
-假设检验、最终报告和科研产物导出。训练退出码 0、达到 target 或模型返回空 jobs 都不能
-绕过合同。负结果与全部实验失败是合法结论，但必须保留失败 attempt 和完整负结果报告。
-
-持久研究记忆包括：
+New runs follow this shape. The full project, code, and experiment identity hashes remain in metadata; directory names are readable labels.
 
 ```text
-hypotheses.json
-experiment_registry.json
-findings.md
-failed_approaches.md
-unresolved_questions.md
-next_decisions.md
+<data-root>/projects/<project-name>--<project-id-prefix>/
+  project.json
+  current.json
+  code-versions/<full-content-hash>/
+  tasks/<task-name>/<date-time>--<run-id>/
+    README.md
+    task.md
+    reports/
+      status.md
+      experiment-comparison.md
+      research_report.md       # only when exporter policy permits
+    experiments/<method>-<variant>-seed-<seed>/attempt-001/
+    .internal/
+      config.json
+      state.json
+      experiment_registry.json
+      dispatch.json
+      scheduler.log
+      scheduler.stderr.log
+      supervisor.log
+      supervisor.stderr.log
+      call-*/
+      round-*/
+      memory/
+      failures.jsonl
+      recovery.jsonl
 ```
 
-这些文件在 session rollover 和模型切换后重新加载。
+The project-level `code-versions` directory is shared by all task runs for that project. Each version is content-addressed, immutable, verified before execution, and retained with its attempt history. A source edit creates a new version. Project IDs bind to the resolved source path. A same-name project at another path gets a separate ID. A collision or moved project requires an explicit mapping; the resolver never silently joins their histories.
 
-## 产物与安全边界
+`README.md`, `reports/`, and `experiments/` are the normal reading entry points. The README links to current status, aggregate comparison, exported reports, local attempt evidence, and recovery records. It marks conclusions as unverified until the completion contract passes. Published files still pass through the existing export whitelist; local README links do not publish data or bypass that exporter.
 
-`runs/` 保存每次 attempt 的配置、日志、恢复权重及分析输入；`artifacts/` 是独立发布
-边界。exporter 只允许配置、聚合指标、曲线、诊断、消融、报告、批准的聚合图和代码版本
-信息。权重只导出位置及 hash。数据、模型权重、特征缓存、PID、锁、session、prompt 和
-scheduler state 不进入科研发布目录。
+The Codex session edits the configured research source checkout. Training and evaluation run from a frozen code version with `cwd` inside that version. Their outputs must go under `LAB_DIR`. Examples are in [examples/](examples/).
 
-源码版本默认保留。只有无引用、明确可重建且独立归档 hash 验证通过的版本才允许回收。
-共享缓存按 checkpoint、数据划分、方法配置和文件内容 hash 绑定；释放引用不会删除缓存。
+## Research config
 
-storage 命令只统计和列清单。即使调用 `storage gc` 也默认不删除；只有逐项检查后显式加
-`--execute` 才回收可重建且无活跃引用的源码版本。实验结果、权重、缓存和用户项目历史内容
-不属于该回收范围。
+Copy [config.research.example.json](config.research.example.json), update the absolute project path, fixed matrix, metric, split hashes, resource paths, and local Codex settings. `model` and `reasoning_effort` are passed through from that config; the Agent does not select a hard-coded model. The shared snapshot store is the default. `snapshot_store` may be explicitly configured in project options.
 
-代理默认使用 `managed`：已启动的 FlClash 会被登记为本次授权管理实例，Codex 完全退出且
-最后一个 Agent 租约释放后执行正常退出；下一个 Codex 阶段自动启动。`shared` 保留手动实例，
-`dedicated` 拒绝接管不属于 Agent 的端口监听。FlClash `stop` 暂停代理，`quit` 退出程序。
-本机真实退出验证需先确认当前代理没有用户用途；模拟生命周期测试不等同于真实 FlClash 验证。
+Context size, session rollover, structured-response repair, scheduler recovery, and maintenance repair have separate settings in `config.json`. New configs roll over on either the configured context threshold or round limit; old `rounds`-only settings remain supported. The maintenance repair budget is separate from research experiment counts. A maintenance patch is tested and saved to the external data root, then the run pauses for review. The current source tree is not hot-swapped while scheduler processes may still import it.
 
-训练和评估使用离线环境变量并清除代理变量。严格网络隔离仍需外部容器或系统策略。
-只读文件权限和启动 hash 用于防误写，不构成针对恶意同 UID 进程的安全沙箱。
+## Reading logs
 
-## 补充诊断
+The log reader keeps raw Codex JSONL and command stdout/stderr. Its display layer distinguishes the source and preserves event order within each source. Example:
 
-Research 模式允许在原授权和预算内安排少量补充诊断，默认最多 6 个实验、3 轮。每项必须
-记录问题、观察证据、假设、修改变量、对照、判定标准、正数计算预算和对完成合同的影响，
-且只能用 validation 做自适应选择。Benchmark 不允许扩展预定义矩阵。
+```text
+[2026-12-19T10:20:01 | scheduler | scheduler_status | info] round=2 phase=batch
+[发生时间未知 | codex | codex_message | info] 验证结果仍缺少独立评估证据……
+[发生时间未知 | codex | command | info] 执行命令：python train.py
+[发生时间未知 | codex | command | info] 命令结束 exit=0 耗时=12s
+[发生时间未知 | train | process_output | error] CUDA out of memory
+[发生时间未知 | train | process_output | error] stderr: CUDA out of memory in worker process
+[…省略 31 条常规输出；完整记录见 .internal/round-002/job-0/train.log]
+```
 
-## 验证与提交
-
-本次只运行模拟任务：
+When the source has no timestamp the display says so; it does not invent an event time. Default logs focus on stage changes, Codex messages and commands, summaries, errors, and recovery. Long routine output is capped in the default view.
 
 ```bash
-python3 -m pytest -q
-python3 -m py_compile *.py
-ruff check agent.py lab.py research.py proxy_manager.py flclash_control.py offline.py storage.py analysis_engine.py analyzers test_*.py
-python3 staged_guard.py
+codex-agent logs -f
+codex-agent logs --source codex
+codex-agent logs --source scheduler
+codex-agent logs --experiment MockMethod_ReadableVariant_seed7 --stage train
+codex-agent logs --level error
+codex-agent logs --tail 100 --color never
+codex-agent logs --raw
+codex-agent logs --since 2026-12-19T09:00:00Z
 ```
 
-`staged_guard.py` 检查暂存文件列表、blob 大小、权重/数组/压缩文件后缀以及禁止的运行目录。
-它不自动暂存或提交文件。
+Use `--source train --raw` or `--source evaluate --raw` for full stage output. Color supports `auto`, `always`, and `never`; non-TTY and `NO_COLOR` use readable plain text by default.
+
+## Legacy tasks and migration
+
+Existing hash-named tasks remain readable through `status`, `logs`, `resume`, and `experiments show`. New tasks use the external layout. No historical run is migrated or cleaned automatically.
+
+First inspect an old run. The command is read-only unless `--execute` is present:
+
+```bash
+codex-agent migrate /path/to/legacy-project/run-id
+codex-agent migrate /path/to/legacy-project/run-id --json
+```
+
+The plan reports source and target, conflicts, active scheduler/worker locks, referenced snapshots, registry/dispatch/owner checks, expected bytes, and planned operations. For a project that moved, map its one old absolute path explicitly:
+
+```bash
+codex-agent migrate /path/to/legacy-project/run-id \
+  --project-map /old/project/path=/new/project/path
+codex-agent migrate /path/to/legacy-project/run-id --execute \
+  --project-map /old/project/path=/new/project/path
+```
+
+Migration copies to a staging directory, verifies file and snapshot hashes, then publishes the new task and only updates `current.json` if the old pointer still refers to that run and there is no newer pointer. An interrupted staging copy can be inspected and resumed by rerunning the same command. The complete original tree remains in place. Review the dry-run output before adding `--execute`.
+
+For a migrated task, view status with `codex-agent status --project /new/project/path`, results with `codex-agent experiments show <experiment-id>`, and logs with `codex-agent logs --project /new/project/path --tail 100 --color never`. Resume with `codex-agent resume --project /new/project/path`. History stays in place until you explicitly review and execute a migration; this implementation does not clean it up.
+
+## Checks
+
+Install test dependencies and run the simulated regression suite:
+
+```bash
+python3 -m pip install -r requirements-test.txt
+python3 -m pytest -q
+python3 -m py_compile agent.py lab.py paths.py research.py storage.py \
+  context_builder.py eventlog.py protocol.py supervisor.py maintenance.py \
+  migration.py doctor.py
+```
+
+Tests use fake Codex, synthetic projects and local subprocesses. They do not represent a real Codex request, GPU training/evaluation, or a live proxy lifecycle.

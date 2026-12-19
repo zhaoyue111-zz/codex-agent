@@ -15,7 +15,7 @@ import lab
 
 class LabTest(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(dir=lab.HERE)
+        temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
         self.root = self.base / "run"

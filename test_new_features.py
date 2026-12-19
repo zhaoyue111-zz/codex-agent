@@ -9,6 +9,7 @@ import analysis_engine
 import research
 import storage
 import lab
+import paths
 from analyzers.segmentation import analyze as analyze_segmentation
 
 
@@ -144,6 +145,26 @@ class StorageAndIdentityTests(unittest.TestCase):
         self.assertEqual(storage.gc_plan(self.root), [])
         storage.collect(self.store, dry_run=False)
         self.assertTrue(marker.exists())
+
+    def test_gc_uses_configured_external_snapshot_store(self):
+        versions = Path(self.tmp.name) / "external-code-versions"
+        source = Path(self.tmp.name) / "source"
+        source.mkdir()
+        (source / "x.py").write_text("x")
+        snapshot, revision = research.Snapshots(versions).acquire(
+            source, "synthetic-owner", {"max_code_file_bytes": 2048, "min_free_gib": 0}
+        )
+        archive = Path(self.tmp.name) / "verified.tar"
+        archive.write_bytes(b"archive")
+        index = research.read(versions / "index.json")
+        index[revision].update(owners=[], rebuildable=True, archive=str(archive), archive_hash=research.filehash(archive))
+        research.write(versions / "index.json", index)
+        research.write(paths.internal_path(self.root, "config.json"), {
+            "project": "/data/CUE-SFDA", "snapshot_store": str(versions)
+        })
+        operations = storage.collect(self.store, dry_run=False)
+        self.assertTrue(operations["operations"])
+        self.assertFalse(snapshot.exists())
 
 
 class ResearchAnalysisTests(unittest.TestCase):

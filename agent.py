@@ -15,20 +15,29 @@ import lab
 import analysis_engine
 import research
 import storage as storage_tools
+import eventlog
+import migration
+import doctor as doctor_tools
 from proxy_manager import ProxyError, ProxyManager, locked
 
-STORE = paths.STATE / "history-data/projects"
+STORE = paths.PROJECTS
 CONFIG = paths.CONFIG / "config.yaml"
 
 
 def location(project):
-    return STORE / hashlib.sha256(os.fsencode(project)).hexdigest()
+    new = paths.preview_project(project)
+    if new.exists():
+        return new
+    legacy = paths.legacy_project(project)
+    if (legacy / "current.json").is_file():
+        return legacy
+    return new
 
 
 def proxy_command(action):
     import yaml
 
-    path = CONFIG if CONFIG.exists() else lab.HERE / "config.yaml"
+    path = paths.config_file()
     config = yaml.safe_load(path.read_text()).get("proxy", {})
     manager = ProxyManager(config)
     if not manager.enabled:
@@ -48,6 +57,8 @@ def proxy_command(action):
 
 
 def current(directory):
+    if (directory / "project.json").is_file():
+        return paths.get_current(directory)
     pointer = directory / "current.json"
     if pointer.exists():
         return directory / lab.read(pointer)
@@ -55,93 +66,109 @@ def current(directory):
 
 
 def apply_reload(root):
-    if lab.read(root / "state.json")["phase"] not in ("ready", "waiting", "paused"):
+    if lab.read(paths.internal_path(root, "state.json"))["phase"] not in ("ready", "waiting", "paused"):
         raise ValueError("未到安全边界，不修改配置。请用普通 resume 接回原任务")
-    lab.reload_config(root, lab.read(root / "config.json"), force=True)
+    lab.reload_config(root, lab.read(paths.internal_path(root, "config.json")), force=True)
 
 
 def queue_resume(root, project, log):
-    pending = root / "pending-resume.json"
+    pending = paths.internal_path(root, "pending-resume.json")
     if pending.exists():
         raise ValueError("已登记自动恢复；再次 stop 可以取消")
-    lab.updated_config(lab.read(root / "config.json"), force=True)
+    lab.updated_config(lab.read(paths.internal_path(root, "config.json")), force=True)
     token = uuid.uuid4().hex
-    process = subprocess.Popen(
-        [sys.executable, "-E", "-u", __file__, "_after_stop", str(root), token],
-        cwd=project,
-        start_new_session=True,
-        stdin=subprocess.DEVNULL,
-        stdout=log,
-        stderr=subprocess.STDOUT,
-    )
+    with paths.internal_path(root, "scheduler.stderr.log").open("a") as error_log:
+        process = subprocess.Popen(
+            [sys.executable, "-E", "-u", __file__, "_after_stop", str(root), token],
+            cwd=project,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=error_log,
+        )
     lab.write(pending, {"token": token, "pid": process.pid})
     lab.log_event(root, f"queued reload after stop PID={process.pid}")
     print(f"已登记安全停止后重载并恢复 PID={process.pid}，再次 stop 可取消")
 
 
 def after_stop(root, token):
-    pending = root / "pending-resume.json"
-    with (root / "scheduler.lock").open("a") as lock:
+    pending = paths.internal_path(root, "pending-resume.json")
+    with (paths.internal_path(root, "scheduler.lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        with locked(root.parent / "project.lock"):
+        with locked(root.parents[2] / "project.lock" if root.parent.parent.name == "tasks" else root.parent / "project.lock"):
             if not pending.exists() or lab.read(pending)["token"] != token:
                 return
             pending.unlink()
-            if current(root.parent) != root or not (root / "STOP").exists():
+            project_data = root.parents[2] if root.parent.parent.name == "tasks" else root.parent
+            if current(project_data) != root or not paths.internal_path(root, "STOP").exists():
                 return
             apply_reload(root)
-            (root / "STOP").unlink()
+            (paths.internal_path(root, "STOP")).unlink()
             lab.log_event(root, "resuming after safe stop")
         lab.run(root, True, os.dup(lock.fileno()))
 
 
 def background(root, project, action, conda=None, reload_config=False):
-    with (root / "scheduler.lock").open("a") as lock, (root / "scheduler.log").open(
+    with (paths.internal_path(root, "scheduler.lock")).open("a") as lock, (paths.internal_path(root, "scheduler.log")).open(
         "a"
     ) as log:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            if reload_config and (root / "STOP").exists():
+            if reload_config and (paths.internal_path(root, "STOP")).exists():
                 return queue_resume(root, project, log)
             raise ValueError("调度器正在运行，请用 codex-agent status 查看") from None
         if action == "resume":
             if reload_config:
                 apply_reload(root)
-            (root / "pending-resume.json").unlink(missing_ok=True)
+            (paths.internal_path(root, "pending-resume.json")).unlink(missing_ok=True)
             if conda:
-                state = lab.read(root / "state.json")
+                state = lab.read(paths.internal_path(root, "state.json"))
                 if state["phase"] not in ("ready", "paused", "waiting"):
                     raise ValueError(
                         "当前阶段可能仍有工作进程，不能切换环境；请先正常恢复并在安全边界停止"
                     )
-                config = lab.read(root / "config.json")
+                config = lab.read(paths.internal_path(root, "config.json"))
                 old = config.get("conda_env") or sys.executable
                 lab.set_conda(config, conda)
-                backup = root / ("config-before-conda-" + uuid.uuid4().hex + ".json")
-                lab.write(backup, lab.read(root / "config.json"))
-                lab.write(root / "config.json", config)
+                backup = paths.internal_dir(root, create=True) / ("config-before-conda-" + uuid.uuid4().hex + ".json")
+                lab.write(backup, lab.read(paths.internal_path(root, "config.json")))
+                lab.write(paths.internal_path(root, "config.json"), config)
                 lab.log_event(root, f"conda: {old} -> {conda}; backup={backup.name}")
-            (root / "STOP").unlink(missing_ok=True)
+            (paths.internal_path(root, "STOP")).unlink(missing_ok=True)
         lab.log_event(root, f"{action} project={project}")
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                "-E",
-                "-u",
-                str(lab.HERE / "lab.py"),
-                "_background",
-                str(root),
-                action,
-                str(lock.fileno()),
-            ],
-            cwd=project,
-            pass_fds=(lock.fileno(),),
-            start_new_session=True,
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
+        with paths.internal_path(root, "scheduler.stderr.log").open("a") as error_log:
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-E",
+                    "-u",
+                    str(lab.HERE / "lab.py"),
+                    "_background",
+                    str(root),
+                    action,
+                    str(lock.fileno()),
+                ],
+                cwd=project,
+                pass_fds=(lock.fileno(),),
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=error_log,
+            )
+        supervisor_log_path = paths.internal_path(root, "supervisor.log")
+        supervisor_log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with supervisor_log_path.open("a") as supervisor_log:
+            with paths.internal_path(root, "supervisor.stderr.log").open("a") as supervisor_error:
+                supervisor = subprocess.Popen(
+                    [sys.executable, "-E", "-u", str(lab.HERE / "supervisor.py"), str(root)],
+                    cwd=project,
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=supervisor_log,
+                    stderr=supervisor_error,
+                )
+        lab.write(paths.internal_path(root, "supervisor.pid.json"), supervisor.pid)
         print(f"后台调度器 PID={process.pid}\n项目：{project}\n运行目录：{root}")
 
 
@@ -157,9 +184,16 @@ def start(args, project, directory, previous):
         raise ValueError(f"找不到任务文件 {task}，可先运行 codex-agent init")
     if not task.read_text().strip():
         raise ValueError(f"任务文件为空：{task}")
-    config = args.config or (CONFIG if CONFIG.exists() else lab.HERE / "config.yaml")
-    root = directory / (time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:10])
+    config = args.config or paths.config_file()
     options = project / "codex-agent.yaml"
+    task_slug = Path(args.task).stem
+    if not args.config and options.is_file():
+        import yaml
+
+        configured = yaml.safe_load(options.read_text()) or {}
+        task_slug = configured.get("task_slug", task_slug)
+    directory = paths.resolve_project(project)
+    root = paths.task_run_path(directory, task_slug)
     lab.initialize(
         root,
         config.resolve(),
@@ -167,18 +201,18 @@ def start(args, project, directory, previous):
         task,
         options if not args.config and options.is_file() else None,
     )
-    lab.write(directory / "current.json", root.name)
+    paths.set_current(directory, root, task_slug)
     background(root, project, "start")
 
 
 def summary(root):
-    state = lab.read(root / "state.json")
+    state = lab.read(paths.internal_path(root, "state.json"))
     running = lab.running(root)
     if state["phase"] == "done":
         label = "已结束"
-    elif (root / "STOP").exists():
+    elif (paths.internal_path(root, "STOP")).exists():
         label = "正在安全停止" if running else "已停止"
-        if (root / "pending-resume.json").exists():
+        if (paths.internal_path(root, "pending-resume.json")).exists():
             label += "（已登记重载并恢复）"
     else:
         label = "运行中" if running else "调度器未运行"
@@ -191,7 +225,7 @@ def live(pid):
 
 def status(root):
     state = lab.status(root)
-    config = lab.read(root / "config.json")
+    config = lab.read(paths.internal_path(root, "config.json"))
     print(
         f"项目：{config.get('project_slug', Path(config['project']).name)} ({config['project']})"
         f"\n任务：{config.get('task_slug', 'legacy')}\n运行目录：{root}\n{summary(root)}"
@@ -205,9 +239,9 @@ def status(root):
         if (
             not detail
             and state.get("reason") == "config_error"
-            and (root / "scheduler.log").is_file()
+            and (paths.internal_path(root, "scheduler.log")).is_file()
         ):
-            for line in reversed(lab.tail(root / "scheduler.log").splitlines()):
+            for line in reversed(lab.tail(paths.internal_path(root, "scheduler.log")).splitlines()):
                 if "config error: " in line:
                     detail = line.partition("config error: ")[2]
                     break
@@ -248,27 +282,42 @@ def status(root):
             stage = "evaluate" if "evaluate.pid.json" in worker else "train"
             pid = worker.get(stage + ".pid.json")
             job = worker["job.json"]
+            process_running = live(pid)
+            process_label = "运行中" if process_running else "阶段切换中"
+            stage_next = "独立评估" if stage == "train" else "回交模型"
             print(
-                f"GPU {job['gpu']} {stage} PID={pid if live(pid) else '-'} "
-                f"实验={job.get('experiment_id', Path(folder).name)}"
+                f"进度：实验={job.get('experiment_id', Path(folder).name)} "
+                f"GPU={job['gpu']} 阶段={stage} 进程={process_label} "
+                f"PID={pid if process_running else '-'}"
             )
             output_dir = Path(job.get("output_directory", folder))
             progress = None
+            total_steps = None
+            best_dice = None
             for candidate in (output_dir / "progress.json", output_dir / "analysis.json"):
                 try:
                     value = lab.read(candidate)
                 except (OSError, ValueError):
                     continue
+                if not isinstance(value, dict):
+                    continue
                 if candidate.name == "progress.json":
                     progress = value.get("iteration", value.get("step", value.get("epoch")))
+                    total_steps = value.get("total_steps", value.get("max_steps", value.get("training_budget")))
+                    best_dice = value.get("best_validation_dice", value.get("best_dice"))
                 else:
                     curve = value.get("curve", [])
                     if curve:
-                        progress = curve[-1].get("step", curve[-1].get("epoch"))
-                if progress is not None:
+                        if progress is None:
+                            progress = curve[-1].get("step", curve[-1].get("epoch"))
+                        values = [row.get(config["metric"]) for row in curve if isinstance(row.get(config["metric"]), (int, float))]
+                        if values and best_dice is None:
+                            best_dice = (max if config["mode"] == "max" else min)(values)
+                if progress is not None and best_dice is not None:
                     break
-            if progress is not None:
-                print(f"  训练进度：{progress}")
+            total_steps = total_steps or job.get("spec", {}).get("params", {}).get("training_budget")
+            steps = f"{progress}/{total_steps}" if progress is not None and total_steps is not None else str(progress if progress is not None else "未知")
+            print(f"  训练步数={steps} 最佳验证{config['metric']}={best_dice if best_dice is not None else '待评估'} 下一阶段={stage_next}")
     print(
         f"Codex：{'运行中' if active_codex else '未运行'} Session ID={state['session'] or '-'}"
     )
@@ -278,7 +327,7 @@ def status(root):
     else:
         try:
             snapshot = proxy.status_snapshot()
-            print("代理：", proxy.config["url"], json.dumps(snapshot, ensure_ascii=False))
+            print("代理：", proxy.config["url"], "状态见运行状态文件")
         except OSError:
             print("代理：无法读取本机监听状态")
     print("配置 GPU：", ",".join(config["gpus"]))
@@ -298,60 +347,180 @@ def status(root):
         print(stats.strip())
     except (OSError, subprocess.SubprocessError):
         print("GPU 实时利用率不可用")
-    registry = research.read(root / "experiment_registry.json", {})
+    registry = research.read(paths.internal_path(root, "experiment_registry.json"), {})
     counts = {name: sum(row.get("status") == name for row in registry.values()) for name in ("succeeded", "failed", "pending", "running")}
-    print("实验计数：", json.dumps(counts, ensure_ascii=False))
+    print("实验计数：", " ".join(f"{name}={counts[name]}" for name in ("succeeded", "failed", "pending", "running")))
     if state.get("notes"):
         print("最近分析：", state["notes"][-1][:500])
-    print("后续动作：", state.get("reason") or ("等待当前阶段完成" if state["phase"] in ("model", "batch") else "进入下一轮"))
+    next_stage = state.get("reason") or ("等待当前阶段完成" if state["phase"] in ("model", "batch") else "生成正式训练任务" if state["phase"] in ("ready", "waiting") else "完成合同核验")
+    print("后续阶段：", next_stage)
 
 
-def logs(root, follow):
-    offsets = {}
-    while True:
-        paths = [root / "scheduler.log"]
-        paths.extend(sorted(root.glob("round-*/job-*/*.log")))
-        paths.extend(sorted(root.glob("call-*/*.log")))
-        paths.extend(sorted(root.glob("call-*/events.jsonl")))
-        for path in paths:
-            size = path.stat().st_size
-            offset = offsets.get(path, max(0, size - 16384))
-            if size <= offset:
-                continue
-            with path.open("rb") as stream:
-                stream.seek(offset)
-                data = stream.read(size - offset)
-                offsets[path] = stream.tell()
-            output = data.decode(errors="replace")
+def _log_sources(root, source):
+    internal = paths.internal_dir(root)
+    groups = {
+        "scheduler": [paths.internal_path(root, "scheduler.log"), paths.internal_path(root, "scheduler.stderr.log"), paths.internal_path(root, "supervisor.log"), paths.internal_path(root, "supervisor.stderr.log")],
+        "worker": sorted(internal.glob("round-*/job-*/worker.log")) + sorted(internal.glob("round-*/job-*/worker.stderr.log")),
+        "codex": sorted(internal.glob("call-*/events.jsonl")) + sorted(internal.glob("call-*/stderr.log")),
+        "train": sorted(internal.glob("round-*/job-*/train.log")) + sorted(internal.glob("round-*/job-*/train.stderr.log")),
+        "evaluate": sorted(internal.glob("round-*/job-*/evaluate.log")) + sorted(internal.glob("round-*/job-*/evaluate.stderr.log")),
+    }
+    if source == "all":
+        selected = ["scheduler", "codex", "worker", "train", "evaluate"]
+    else:
+        selected = [source]
+    sources = []
+    for name in selected:
+        for path in groups[name]:
+            if path.is_file():
+                sources.append((name, path))
+    return sources
+
+
+def logs(
+    root,
+    follow=False,
+    *,
+    source="all",
+    experiment=None,
+    stage=None,
+    level=None,
+    raw=False,
+    since=None,
+    tail=100,
+    color="auto",
+):
+    if source not in ("all", "codex", "scheduler", "worker", "train", "evaluate"):
+        raise ValueError("invalid log source")
+    if color not in ("auto", "always", "never"):
+        raise ValueError("color must be auto, always, or never")
+    use_color = color == "always" or (
+        color == "auto" and sys.stdout.isatty() and "NO_COLOR" not in os.environ
+    )
+    color_mode = "always" if use_color else "never"
+    since_time = None
+    if since:
+        try:
+            since_time = __import__("datetime").datetime.fromisoformat(
+                since.replace("Z", "+00:00")
+            )
+        except ValueError as exc:
+            raise ValueError("--since expects an ISO date or time") from exc
+        if since_time.tzinfo is None:
+            since_time = since_time.replace(tzinfo=__import__("datetime").timezone.utc)
+
+    readers = {}
+    adapters = {}
+    sequences = {}
+    printed = set()
+    omitted = {}
+    omitted_sources = {}
+    shown_counts = {}
+    compact_default = (
+        source == "all" and not any((experiment, stage, level, raw, since))
+    )
+
+    def default_visible(record):
+        if not compact_default:
+            return True
+        category = record.get("source")
+        body = str(record.get("body", ""))
+        if category == "scheduler":
+            return record.get("level") == "error" or bool(__import__("re").search(
+                r"phase=|进程=已结束|Codex exit=|exception|恢复|recovery|paused|done|failed|错误|异常",
+                body, __import__("re").I,
+            ))
+        if category in ("train", "evaluate", "worker"):
+            return True
+        if category == "codex":
+            return record.get("type") in ("codex_message", "command", "file_change", "error", "unknown")
+        return True
+
+    def emit(name, path, lines):
+        seq = sequences.get(path, 0)
+        records = []
+        for raw_line in lines:
             if path.name == "events.jsonl":
-                rendered = []
-                for line in output.splitlines():
-                    try:
-                        event = lab.json.loads(line)
-                    except ValueError:
+                adapter = adapters.setdefault(path, eventlog.EventAdapter())
+                record = adapter.codex(raw_line, task=root.name, path=path, seq=seq)
+                record["sequence"] = seq
+            else:
+                record = eventlog.normalize_text(
+                    raw_line,
+                    source="scheduler" if path.name == "scheduler.log" else name,
+                    task=root.name,
+                    path=path,
+                    seq=seq,
+                )
+                if path.name.endswith(".stderr.log") or path.name == "stderr.log":
+                    record["body"] = "stderr: " + str(record.get("body", ""))
+            job_file = path.parent / "job.json"
+            if job_file.is_file():
+                try:
+                    job = lab.read(job_file) or {}
+                except (OSError, ValueError):
+                    job = {}
+                if isinstance(job, dict):
+                    record["experiment"] = job.get("experiment_id")
+                    record["attempt"] = job.get("attempt")
+                    if record.get("stage") is None and path.name.startswith(("train", "evaluate")):
+                        record["stage"] = "train" if path.name.startswith("train") else "evaluate"
+            seq += 1
+            if experiment and record.get("experiment") not in (None, experiment):
+                continue
+            if stage and record.get("stage") not in (None, stage):
+                continue
+            if level and record.get("level") != level:
+                continue
+            if since_time and record.get("occurred_at"):
+                try:
+                    happened = __import__("datetime").datetime.fromisoformat(
+                        record["occurred_at"].replace("Z", "+00:00")
+                    )
+                    if happened.tzinfo is None:
+                        happened = happened.replace(tzinfo=__import__("datetime").timezone.utc)
+                    if happened < since_time:
                         continue
-                    item = event.get("item", {})
-                    kind = item.get("type")
-                    if kind == "agent_message" and event["type"] == "item.completed":
-                        rendered.append("Codex: " + item.get("text", ""))
-                    elif kind == "command_execution" and event["type"] == "item.started":
-                        rendered.append("执行: " + item.get("command", ""))
-                    elif kind == "command_execution" and event["type"] == "item.completed":
-                        rendered.append(f"命令结束 exit={item.get('exit_code')}")
-                    elif kind == "file_change" and event["type"] == "item.completed":
-                        files = ", ".join(
-                            change.get("path", "") for change in item.get("changes", [])
-                        )
-                        rendered.append("修改: " + files)
-                    elif event.get("type") in ("error", "turn.failed"):
-                        rendered.append("Codex错误: " + str(event.get("message", event)))
-                output = "\n".join(rendered)
-                if output:
-                    output += "\n"
-                else:
+                except ValueError:
+                    pass
+            if not default_visible(record):
+                omitted[path] = omitted.get(path, 0) + 1
+                omitted_sources[path] = name
+                continue
+            if compact_default and name in ("train", "evaluate", "worker"):
+                if shown_counts.get(path, 0) >= 20:
+                    omitted[path] = omitted.get(path, 0) + 1
+                    omitted_sources[path] = name
                     continue
+                shown_counts[path] = shown_counts.get(path, 0) + 1
+            records.append(record)
+        sequences[path] = seq
+        if not records:
+            return
+        if path not in printed:
             print(f"==> {path.relative_to(root)} <==", flush=True)
-            print(output, end="", flush=True)
+            printed.add(path)
+        for record in records:
+            text = eventlog.format_record(record, color=color_mode, raw=raw)
+            print(text, flush=True)
+
+    # Stable source order is scheduler, Codex, worker, train, evaluate; each reader
+    # independently preserves its original record order.
+    while True:
+        sources = _log_sources(root, source)
+        for name, path in sources:
+            reader = readers.get(path)
+            if reader is None:
+                reader = readers[path] = eventlog.IncrementalLineReader(path, tail=tail)
+                lines = reader.initial()
+            else:
+                lines = reader.poll()
+            emit(name, path, lines)
+        if omitted:
+            for path in sorted(omitted):
+                count = omitted.pop(path)
+                if count:
+                    print(f"[…省略 {count} 条常规输出；完整记录见 {path.relative_to(root)}，使用 --source {omitted_sources.pop(path, path.stem)} --raw 查询]", flush=True)
         if not follow:
             return
         time.sleep(0.5)
@@ -359,8 +528,10 @@ def logs(root, follow):
 
 def experiment_rows():
     rows = []
-    for path in sorted(STORE.glob("*/*/experiment_registry.json")):
-        root = path.parent
+    for root in paths.iter_run_roots(STORE):
+        path = paths.internal_path(root, "experiment_registry.json")
+        if not path.is_file():
+            continue
         for row in research.read(path, {}).values():
             rows.append((root, row))
     return rows
@@ -437,6 +608,13 @@ def main():
     experiments = commands.add_parser("experiments", help="列出、查看或比较科研实验")
     experiments.add_argument("experiment_action", nargs="?", choices=("list", "show", "compare"))
     experiments.add_argument("identifiers", nargs="*")
+    migrate = commands.add_parser("migrate", help="旧任务迁移检查；默认只输出 dry-run 计划")
+    migrate.add_argument("source", type=Path)
+    migrate.add_argument("--execute", action="store_true", help="执行已显示的迁移计划")
+    migrate.add_argument("--json", action="store_true")
+    migrate.add_argument("--project-map", help="显式映射旧绝对项目路径 NEW；格式 OLD=NEW，仅匹配该一条路径")
+    doctor = commands.add_parser("doctor", help="只读检查本机安装、路径和 Codex 参数")
+    doctor.add_argument("--smoke", action="store_true", help="显式执行一次真实 Codex 只读调用")
     for action in ("start", "status", "logs", "stop", "resume", "list", "init"):
         command = commands.add_parser(action)
         if action != "list":
@@ -446,6 +624,14 @@ def main():
             command.add_argument("--config", type=Path)
         if action == "logs":
             command.add_argument("-f", "--follow", action="store_true")
+            command.add_argument("--source", choices=("codex", "scheduler", "worker", "train", "evaluate"), default="all")
+            command.add_argument("--experiment")
+            command.add_argument("--stage", choices=("train", "evaluate"))
+            command.add_argument("--level", choices=("debug", "info", "warning", "error"))
+            command.add_argument("--raw", action="store_true")
+            command.add_argument("--since")
+            command.add_argument("--tail", type=int, default=100)
+            command.add_argument("--color", choices=("auto", "always", "never"), default="auto")
         if action == "resume":
             options = command.add_mutually_exclusive_group()
             options.add_argument(
@@ -479,10 +665,47 @@ def main():
             parser.error(f"{args.experiment_action or 'list'} 需要 {required} 个实验 ID")
         experiments_command(args.experiment_action, args.identifiers)
         return
+    if args.action == "doctor":
+        result = doctor_tools.inspect(smoke=args.smoke)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    if args.action == "migrate":
+        project_map = None
+        if args.project_map:
+            old, separator, new = args.project_map.partition("=")
+            if not separator or not old or not new:
+                parser.error("--project-map 格式必须为 OLD=NEW")
+            project_map = (old, new)
+        plan = migration.plan(args.source, project_map=project_map)
+        if args.json:
+            print(json.dumps(plan, ensure_ascii=False, indent=2))
+        else:
+            print("迁移计划（默认 dry-run；源目录保持不变）")
+            print(f"源：{plan['source']}\n目标：{plan['target']}\n快照库：{plan['snapshot_target']}")
+            print(f"预计复制：{plan['estimated_bytes']} bytes（运行数据 {plan['run_bytes']}，代码快照 {plan['snapshot_bytes']}）")
+            print(f"目标可用空间：{plan['available_bytes']} bytes")
+            print(f"跨文件系统：{'是' if plan['cross_device'] else '否'}")
+            if plan.get("project_mapping"):
+                print(f"显式项目路径映射：{plan['project_mapping']['from']} -> {plan['project_mapping']['to']}")
+            print("冲突：" + ("；".join(plan['conflicts']) if plan['conflicts'] else "无"))
+            for check in plan.get("reference_checks", []):
+                print("核对：" + json.dumps(check, ensure_ascii=False, sort_keys=True))
+            if plan.get("resumable_staging"):
+                print("发现匹配的迁移暂存目录，可继续校验和发布。")
+            if plan.get("published_pending_pointer"):
+                print("发现已校验的目标目录；仅在旧 current 指针仍指向源任务时补齐指针切换。")
+            print("预计操作：")
+            for operation in plan["operations"]:
+                print("  - " + operation)
+        if args.execute:
+            target = migration.execute(plan)
+            print("迁移已校验并发布：", target)
+        else:
+            print("dry-run 未写入文件；确认计划后加 --execute 执行。")
+        return
     if args.action == "list":
-        for path in sorted(STORE.glob("*/*/state.json")):
-            root = path.parent
-            print(lab.read(root / "config.json")["project"], root.name, summary(root))
+        for root in paths.iter_run_roots(STORE):
+            print(lab.read(paths.internal_path(root, "config.json"))["project"], root.name, summary(root))
         return
     project = args.project.resolve()
     if args.action == "init":
@@ -492,7 +715,6 @@ def main():
         return
     if STORE.is_symlink() and not STORE.is_dir():
         parser.error("实验存储不可用，请检查数据盘挂载和软链接")
-    directory = location(project)
     if args.action == "start":
         if (
             not project.is_dir()
@@ -502,7 +724,9 @@ def main():
             or project.is_relative_to(STORE.resolve())
         ):
             parser.error("请指定独立的科研项目目录，不能与任务存储目录重叠")
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        directory = paths.resolve_project(project)
+    else:
+        directory = location(project)
     if not directory.exists():
         parser.error("该项目尚无任务")
     with locked(directory / "project.lock"):
@@ -512,17 +736,28 @@ def main():
         if not root:
             parser.error("该项目尚无任务")
         if args.action in ("stop", "resume"):
-            if lab.read(root / "state.json")["phase"] == "done":
+            if lab.read(paths.internal_path(root, "state.json"))["phase"] == "done":
                 parser.error("任务已完成，不会重复执行")
             if args.action == "stop":
-                (root / "pending-resume.json").unlink(missing_ok=True)
-                (root / "STOP").touch()
+                (paths.internal_path(root, "pending-resume.json")).unlink(missing_ok=True)
+                (paths.internal_path(root, "STOP")).touch()
                 lab.log_event(root, "stop requested")
                 print("已请求安全停止，等待当前阶段完成")
                 return
             return background(root, project, "resume", args.conda, args.reload_config)
     if args.action == "logs":
-        logs(root, args.follow)
+        logs(
+            root,
+            args.follow,
+            source=args.source,
+            experiment=args.experiment,
+            stage=args.stage,
+            level=args.level,
+            raw=args.raw,
+            since=args.since,
+            tail=args.tail,
+            color=args.color,
+        )
     else:
         status(root)
 

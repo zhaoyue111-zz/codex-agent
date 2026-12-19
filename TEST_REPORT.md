@@ -34,3 +34,13 @@ FlClash 本机只读检查：找到用户手动启动的 `/usr/share/FlClash/FlC
 旧回归初次发现并已修复：offline 配置路径失效、日志流变量覆盖输出目录、初始化低磁盘处理、代理共享锁释放顺序、旧配置新增默认值兼容和进程消失时代理检测异常。测试 fixture 的私有配置/状态位置已对齐当前路径；项目 cwd、匿名 jobs、target 即完成断言已更新为新契约，未跳过测试。
 
 局限：测试验证机械合同和恢复行为，不证明科研结论正确；没有执行真实模型训练、恶意同 UID 写入攻击或领域特定统计检验。通知测试使用 SMTP mock，代理生命周期使用 localhost stub。本机人工 FlClash 当前正在监听，因此没有强行执行真实退出测试。
+
+## 2026-12-19 外部运行目录、监督和日志回归
+
+开始改造时先保存了现有回归状态：在排除冻结研究快照前，裸 `pytest` 会递归收集 `runtime-state` 中的历史测试副本并产生约 167 个收集错误；加入 `pytest.ini` 的收集边界后，改造前起始套件记录为 10 个失败。历史目录本身未更改。测试路径改为临时目录，避免把模拟任务写进 Agent 源码树。
+
+最终 `python -m pytest -q`：**115 passed in 36.37s**。附加定向回归：`test_log_reader.py` 10 项、`test_maintenance.py` 8 项、`test_migration.py` 9 项均通过。`python -m py_compile *.py`、JSON 解析检查及 `git diff --check` 均通过。
+
+新增模拟回归包括：超过 16 KB 的单条 Codex 消息、JSONL 半行和跨块中文、日志轮转/截断/同 inode 更长改写、Codex 结构化最终回复显示 analysis、命令与 stdout/stderr 关联、默认来源分辨；外部数据根与快照库全链路、同项目跨任务快照共享、源码改变产生新 revision；旧任务 dry-run 无写入、锁阻止迁移、stage 与发布后的中断恢复、逐路径校验、owner 合并和不覆盖新 current 指针；结构化 job 纠错不派发、research_updates 原子更新、上下文预算与证据路径、混合/旧式 session rollover；监督 STOP/锁/故障指纹/网络与额度等待、隔离维护补丁失败暂停，以及维护补丁不改科研评价模块、不删除旧测试断言的检查；还有已有并发、GPU 门控、代理 stub、stop/resume、不可变快照、完成合同与发布白名单回归。
+
+实际执行 `bin/codex-agent doctor`，只读检查通过，发现本机 `codex-cli 0.177.3` 并成功读取 `--version`、`exec --help`、`exec resume --help`。未执行 doctor 的 `--smoke`，没有真实 Codex 模型调用、GPU 训练或评估、科研数据运行、历史迁移或真实代理生命周期切换。模拟测试不能替代这些真实运行验收。

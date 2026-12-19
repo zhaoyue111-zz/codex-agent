@@ -53,3 +53,31 @@ Codex 的 worker 收到 SIGTERM/SIGINT 会走异常释放路径；模型调用�
 实验目录现为 project/task/experiment/attempt 四段可读路径；注册表保留内部 project path hash、代码 revision、identity hash相关的完整配置比较、attempt 时间和运行时长。compare 对齐共同 step，不使用不同最终 iteration 判胜负。分析层发现共同初始化峰值、共享事实异常，分割插件只将 train/validation 统计用于分析，test split 不进入决策。
 
 剩余限制：active TCP 状态只能提示代理忙，无法对所有客户端作可靠归属；保守用户策略由显式 managed 授权决定。FlClash GUI 是否部署、菜单语言和 systemd user session 在目标机器仍需要真实运行验证；目前执行只读 inspect。训练入口若未持续更新 progress.json 或 analysis.json，运行中的精确 iteration 不可展示。自由文本/图像的完整隐私识别无法由规则保证，存在敏感字段或本地路径时 exporter 拒绝，图和文本仍要求显式聚合声明。
+
+## 2026-12-19 路径、会话、恢复和日志复审
+
+本节为本次改造的当前结论。2026-12-17 与 2026-12-18 的目录、安装和实验路径描述是历史状态，不能据此判断现在的默认位置；README 和 `AGENT_ARCHITECTURE.md` 已更新为当前行为。工作开始时保留了已有的 `agent.py`、`lab.py`、`research.py` 修改及 `.idea/`；没有重置工作树或触碰 `.idea/`。
+
+### 八部分状态
+
+| 部分 | 状态 | 当前实现与边界 |
+|---|---|---|
+| 1. 已知缺陷 | 已完成并回归 | `paths.snapshot_store()` 贯通初始化、batch、释放、库存和 GC；`eventlog.IncrementalLineReader` 保存半行、跨块字节、轮转、删除、重建和同 inode 改写；`protocol.py` 对输出和派发校验失败有限纠错；`supervisor.py` 在主循环外恢复；`ContextBuilder` 控制注入；prompt 区分源码 cwd 与冻结执行 cwd。 |
+| 2. 存储和入口 | 已完成并模拟验收 | `paths.py` 管理源码、配置、数据、项目和 run 路径；新任务写到外部 `projects/<name>--<id>/tasks/...`，共享 `code-versions`，内部控制面写 `.internal`；在 Agent 源码树中初始化或创建项目运行目录会拒绝；`bin/codex-agent` 可迁移。 |
+| 3. 迁移与旧兼容 | 已完成模拟验收 | `agent.location()` 和旧路径枚举保留旧任务入口；`migration.py` 默认只读，检查活动锁、project identity、重复内部路径、registry、dispatch、每条 src 链接、snapshot owners 和空间；精确 `--project-map`；逐路径核对暂存数据后发布，owner 索引合并保留其他任务引用，当前指针使用“仍指向源任务且目标无更新指针”的安全切换。测试覆盖 dry-run 无写、阶段续传、发布后恢复、哈希路径核对和指针并发。没有迁移任何历史用户目录。 |
+| 4. 研究会话和输出纠错 | 已完成并模拟验收 | `ContextBuilder`、差量不可变记忆版本、按预算压缩记录、Codex 实际 help 探测、结构化 jobs schema、完整更新校验、更新原子提交及有界同 session 纠错。真实 Codex 请求未执行。 |
+| 5. 监督和维护 | 部分完成 | 锁/进程身份核验、故障证据、重启预算、重复指纹熔断、STOP 优先和隔离维护副本均已实现；候选补丁只允许维护清单内 Agent 模块，保护科研分析/领域适配模块和原有测试断言，候选编译及 pytest 后保存并暂停。当前源码架构不能安全原子替换运行代码，因此不会自动应用补丁；真实维护 Codex 会话未执行。 |
+| 6. 日志 | 部分完成 | Codex JSONL 和命令/训练/评估/worker/调度器/监督进程 stdout 与 stderr 分别保留；适配层保留未知事件，清除终端控制字符，支持完整记录 tail、半行/UTF-8、轮转/重建、命令关联、筛选、颜色和默认限量。多来源采用固定来源顺序与每源顺序；缺少源时间戳时不提供虚构的全局时间线。 |
+| 7. 安装和诊断 | 已完成并模拟验收 | 入口可迁移；`requirements.txt`/`requirements-test.txt` 固定依赖；`doctor` 默认只读地检查路径、权限可访问性、归一化配置和 CLI 支持。真实 smoke test 是显式 `--smoke`，未执行。 |
+| 8. 回归验收 | 115 项模拟测试通过；真实项未验证 | 覆盖日志、路径、快照、迁移、结构化协议、原子记忆、监督/维护候选、LAB_DIR 冻结 cwd、旧测试、并发/代理 stub、stop/resume、完成合同与发布白名单。所有科研任务均为模拟。真实模型调用、GPU 训练/评估、科研数据和真实代理生命周期没有运行。 |
+
+### 关键可审查位置
+
+- 路径和身份：`paths.py` 的 `resolve_project`, `task_run_path`, `snapshot_store`, `internal_path`, `get_current`。
+- 快照和实验记录：`lab.py` 的 `initialize`, `batch`, `validate_dispatch`; `research.py` 的 `Snapshots`, `Registry`, `release_caches`；`storage.py` 的库存与 GC。
+- 上下文和结构化输出：`context_builder.py`, `protocol.py`, `schema.json`, `research.apply_updates`。
+- 独立监督/候选维护：`supervisor.py`, `maintenance.py`, `lab.record_scheduler_fault`。
+- 事件阅读：`eventlog.py`, `agent.logs`。
+- 迁移/诊断：`migration.py`, `doctor.py`, `bin/codex-agent`。
+
+测试入口为 `pytest.ini` + `python3 -m pytest -q`。该配置排除仓库内冻结的 `runtime-state` 研究快照，避免把历史目录中不可导入的测试副本当成本项目测试集合；没有删除或更改历史数据。

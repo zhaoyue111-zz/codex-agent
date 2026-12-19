@@ -12,8 +12,11 @@ import re
 import shutil
 import tempfile
 import time
+import uuid
 
 import analysis_engine
+import protocol
+import paths
 
 MEMORY = (
     "hypotheses.json",
@@ -23,6 +26,17 @@ MEMORY = (
     "unresolved_questions.md",
     "next_decisions.md",
 )
+VERSIONED_UPDATES = set(MEMORY) - {"experiment_registry.json"} | {
+    "completion_evidence.json",
+    "analysis_report.md",
+    "ablation_report.md",
+    "hypothesis_report.md",
+    "failure_report.md",
+    "public_artifacts.json",
+}
+VERSIONED_JSON = {
+    name for name in VERSIONED_UPDATES if name.endswith(".json")
+}
 CHECKS = (
     "matrix",
     "evaluation",
@@ -77,10 +91,16 @@ SENSITIVE_EXPORT = re.compile(
 
 
 def read(p, default=None):
+    p = paths.map_internal_file(Path(p))
+    memory_root = p.parent.parent if p.parent.name == ".internal" else p.parent
+    if p.name in VERSIONED_JSON and (memory_root / ".internal/memory/current").is_symlink():
+        value = update_value(memory_root, p.name, default)
+        return value
     return json.loads(p.read_text()) if p.exists() else default
 
 
 def write(p, value):
+    p = paths.map_internal_file(Path(p))
     p.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=p.parent)
     try:
@@ -97,7 +117,7 @@ def write(p, value):
 @contextlib.contextmanager
 def lock(root):
     root.mkdir(parents=True, exist_ok=True)
-    with (root / ".research.lock").open("a") as f:
+    with paths.internal_path(root, ".research.lock").open("a") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         yield
 
@@ -113,6 +133,15 @@ def slug(value):
     return value[:63]
 
 
+def display_experiment_name(spec):
+    explicit = spec.get("display_name")
+    if isinstance(explicit, str) and explicit.strip():
+        label = explicit.strip()
+    else:
+        label = f"{spec.get('method', 'method')} / {spec.get('variant', 'variant')} / seed {spec.get('seed', '?')}"
+    return slug(label)
+
+
 def filehash(p):
     h = hashlib.sha256()
     with p.open("rb") as f:
@@ -122,14 +151,147 @@ def filehash(p):
 
 
 def memory(root):
+    root = Path(root)
+    current = root / ".internal/memory/current"
+    if current.is_symlink():
+        values = memory_values(root)
+        rendered = {}
+        for name in MEMORY:
+            if name in values:
+                value = values[name]
+                rendered[name] = (
+                    json.dumps(value, ensure_ascii=False, indent=2)
+                    if name.endswith(".json")
+                    else value
+                )
+            else:
+                rendered[name] = ""
+        return rendered
     for name in MEMORY:
-        p = root / name
+        p = paths.internal_path(root, name)
         if not p.exists():
             if name.endswith(".json"):
                 write(p, {})
             else:
                 p.write_text("# " + name[:-3] + "\n")
-    return {name: (root / name).read_text() for name in MEMORY}
+    return {name: paths.internal_path(root, name).read_text() for name in MEMORY}
+
+
+def _memory_directory(root):
+    return Path(root) / ".internal" / "memory"
+
+
+def _version_chain(root):
+    current = _memory_directory(root) / "current"
+    if not current.is_symlink():
+        return []
+    versions = _memory_directory(root) / "versions"
+    version_id = current.resolve().name
+    seen = set()
+    chain = []
+    while version_id:
+        if version_id in seen:
+            raise ValueError("research memory version chain contains a cycle")
+        seen.add(version_id)
+        directory = versions / version_id
+        record = read(directory / "record.json", {})
+        changes = read(directory / "updates.json", {})
+        if not isinstance(record, dict) or not isinstance(changes, dict):
+            raise ValueError("invalid immutable research memory record")
+        chain.append((version_id, record, changes))
+        version_id = record.get("parent")
+    return list(reversed(chain))
+
+
+def memory_values(root):
+    root = Path(root)
+    chain = _version_chain(root)
+    if chain:
+        values = {}
+        for _, _, changes in chain:
+            values.update(changes)
+        return values
+    values = {}
+    for name in VERSIONED_UPDATES:
+        path = paths.internal_path(root, name)
+        if not path.is_file():
+            continue
+        if name.endswith(".json"):
+            try:
+                values[name] = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+        else:
+            values[name] = path.read_text(errors="replace")
+    return values
+
+
+def update_value(root, name, default=None):
+    return memory_values(root).get(name, default)
+
+
+def _commit_memory(root, changes):
+    root = Path(root)
+    directory = _memory_directory(root)
+    versions = directory / "versions"
+    versions.mkdir(parents=True, exist_ok=True)
+    chain = _version_chain(root)
+    previous = chain[-1][0] if chain else None
+    version_id = uuid.uuid4().hex
+    staging = Path(tempfile.mkdtemp(prefix="pending-", dir=versions))
+    try:
+        (staging / "updates.json").write_text(
+            json.dumps(changes, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        )
+        (staging / "record.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "id": version_id,
+                    "parent": previous,
+                    "committed_at": time.time(),
+                    "changed_fields": sorted(changes),
+                },
+                ensure_ascii=False,
+                indent=2,
+            ) + "\n"
+        )
+        (staging / "updates.json").chmod(0o444)
+        (staging / "record.json").chmod(0o444)
+        target = versions / version_id
+        os.replace(staging, target)
+        target.chmod(0o555)
+        temp_link = directory / ("current." + uuid.uuid4().hex)
+        os.symlink(str(Path("versions") / version_id), temp_link)
+        os.replace(temp_link, directory / "current")
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+
+
+def initialize_memory(root):
+    root = Path(root)
+    if (_memory_directory(root) / "current").is_symlink():
+        return memory(root)
+    memory(root)  # Keep and read any legacy-format material without deleting it.
+    initial = {}
+    for name in VERSIONED_UPDATES:
+        path = paths.internal_path(root, name)
+        if not path.is_file():
+            continue
+        try:
+            initial[name] = json.loads(path.read_text()) if name.endswith(".json") else path.read_text()
+        except ValueError:
+            initial[name] = {}
+    _commit_memory(root, initial)
+    return memory(root)
+
+
+def memory_history(root):
+    return [
+        {"id": version_id, **record}
+        for version_id, record, _ in _version_chain(root)
+    ]
 
 
 class Snapshots:
@@ -142,6 +304,51 @@ class Snapshots:
     def __init__(self, root):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def referenced_files(project):
+        """Return safe, explicit task.md file references as reference-only inputs."""
+        project = Path(project).resolve()
+        task = project / "task.md"
+        if not task.is_file() or task.is_symlink():
+            return []
+        text = task.read_text(errors="replace")
+        candidates = [value for pair in re.findall(r"`([^`]+)`|\[[^\]]+\]\(([^)]+)\)", text) for value in pair if value]
+        suffixes = CODE | {".csv", ".tsv", ".jsonl", ".log", ".rst", ".xml"}
+        candidates.extend(
+            re.findall(
+                r"(?<![\w/.-])([\w\u4e00-\u9fff.-]+(?:/[\w\u4e00-\u9fff.-]+)*\.(?:"
+                + "|".join(re.escape(suffix[1:]) for suffix in sorted(suffixes))
+                + r"))(?![\w.-])",
+                text,
+                flags=re.IGNORECASE,
+            )
+        )
+        references = set()
+        for candidate in candidates:
+            raw = candidate.strip().split("#", 1)[0]
+            path = Path(raw)
+            if (
+                not raw
+                or path.is_absolute()
+                or ".." in path.parts
+                or path.suffix.lower() not in suffixes
+                or any(part.lower() in BLOCKED for part in path.parts)
+            ):
+                continue
+            source = project / path
+            cursor = project
+            traverses_symlink = False
+            for part in path.parts:
+                cursor = cursor / part
+                traverses_symlink = traverses_symlink or cursor.is_symlink()
+            if (
+                source.is_file()
+                and not traverses_symlink
+                and source.resolve().is_relative_to(project)
+            ):
+                references.add(path.as_posix())
+        return sorted(references)
 
     def acquire(self, project, owner, config):
         started = time.monotonic()
@@ -177,6 +384,12 @@ class Snapshots:
                 if p.stat().st_size > config.get("max_code_file_bytes", 2 * 1024**2):
                     raise ValueError("oversized code file: " + rel)
                 entries[rel] = [filehash(p), bool(p.stat().st_mode & 0o111)]
+        historical_references = self.referenced_files(project)
+        for rel in historical_references:
+            p = project / rel
+            if p.stat().st_size > config.get("max_code_file_bytes", 2 * 1024**2):
+                raise ValueError("oversized historical reference: " + rel)
+            entries[rel] = [filehash(p), bool(p.stat().st_mode & 0o111)]
         # Explicit project resources may extend the suffix allowlist, but never
         # the trust boundary or the dataset/checkpoint exclusions.
         for item in config.get("snapshot_include", []):
@@ -210,7 +423,7 @@ class Snapshots:
                 if p.stat().st_size > maximum:
                     raise ValueError("snapshot resource exceeds its approved max_bytes: " + rel)
                 entries[rel] = [filehash(p), bool(p.stat().st_mode & 0o111)]
-        revision = digest(entries)
+        revision = digest({"files": entries, "historical_references": historical_references})
         with lock(self.root):
             db = read(self.root / "index.json", {})
             target = self.root / revision
@@ -232,7 +445,12 @@ class Snapshots:
                             raise ValueError("source changed during snapshot")
                         dst.chmod(0o555 if executable else 0o444)
                     write(
-                        tmp / "manifest.json", {"revision": revision, "files": entries}
+                        tmp / "manifest.json",
+                        {
+                            "revision": revision,
+                            "files": entries,
+                            "historical_references": historical_references,
+                        },
                     )
                     (tmp / "manifest.json").chmod(0o444)
                     for base, dirs, files in os.walk(tmp, topdown=False):
@@ -326,19 +544,31 @@ class Registry:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", eid):
             raise ValueError("unsafe experiment ID")
         with lock(self.root):
-            p = self.root / "experiment_registry.json"
+            p = paths.internal_path(self.root, "experiment_registry.json")
             db = read(p, {})
-            config = read(self.root / "config.json", {})
+            config = read(paths.internal_path(self.root, "config.json"), {})
             project_slug = config.get("project_slug", "project")
             task_slug = config.get("task_slug", "research")
             project_id = digest(str(Path(config.get("project", ".")).resolve()))[:16]
-            identity = dict(spec, code_revision=revision)
+            identity = {
+                key: spec[key]
+                for key in (
+                    "method", "variant", "seed", "hypothesis_id", "params",
+                    "dataset_split_hash", "initialization_hash", "cache_dependencies",
+                    "supplemental", "analyzer", "domain_analyzer",
+                )
+                if key in spec
+            }
+            identity["code_revision"] = revision
+            display = display_experiment_name(spec)
             if eid in db and db[eid]["identity"] != identity:
                 raise ValueError("experiment identity collision; use a new variant")
             row = db.setdefault(
                 eid,
                 dict(
                     experiment_id=eid,
+                    display_name=display,
+                    display_names=[display],
                     project_slug=project_slug,
                     project_id=project_id,
                     task_slug=task_slug,
@@ -353,7 +583,9 @@ class Registry:
                     attempts=[],
                     status="pending",
                     result_directory=str(
-                        self.root / "artifacts" / project_slug / task_slug / eid
+                        self.root / "reports" / "experiments" / display
+                        if paths.is_new_run(self.root)
+                        else self.root / project_slug / task_slug / eid
                     ),
                     metrics={},
                     identity=identity,
@@ -365,8 +597,16 @@ class Registry:
                     return eid, previous["attempt"]
             if row["status"] in ("running", "succeeded"):
                 raise ValueError("experiment already active or successful")
+            if display not in row.setdefault("display_names", []):
+                row["display_names"].append(display)
+            row["display_name"] = display
             n = len(row["attempts"]) + 1
-            row["attempts"].append({"attempt": n, "owner": owner, "status": "running"})
+            row["attempts"].append({
+                "attempt": n,
+                "owner": owner,
+                "status": "running",
+                "display_name": display,
+            })
             row["attempts"][-1]["started_at"] = time.time()
             row["status"] = "running"
             write(p, db)
@@ -374,7 +614,7 @@ class Registry:
 
     def finish(self, eid, attempt, result):
         with lock(self.root):
-            p = self.root / "experiment_registry.json"
+            p = paths.internal_path(self.root, "experiment_registry.json")
             db = read(p, {})
             row = db[eid]
             a = row["attempts"][attempt - 1]
@@ -389,8 +629,14 @@ class Registry:
             write(p, db)
 
 
-def cache_acquire(root, dependency, owner, spec):
-    """Never delete shared cache/weights. Bind content and all semantic inputs."""
+def validate_cache_dependency(dependency, spec):
+    """Check content and semantic bindings without acquiring an owner reference."""
+    if not isinstance(dependency, dict):
+        raise ValueError(
+            "cache dependency must be an object with checkpoint_hash, "
+            "dataset_split_hash, method_config_hash, sha256, and path; "
+            f"got {type(dependency).__name__}: {dependency!r}"
+        )
     for k in (
         "checkpoint_hash",
         "dataset_split_hash",
@@ -408,8 +654,13 @@ def cache_acquire(root, dependency, owner, spec):
         raise ValueError("incompatible cache binding")
     if filehash(Path(dependency["path"])) != dependency["sha256"]:
         raise ValueError("cache corrupt")
+
+
+def cache_acquire(root, dependency, owner, spec):
+    """Never delete shared cache/weights. Bind content and all semantic inputs."""
+    validate_cache_dependency(dependency, spec)
     with lock(root):
-        p = root / "cache_dependencies.json"
+        p = paths.internal_path(root, "cache_dependencies.json")
         db = read(p, {})
         row = db.setdefault(
             digest(dependency), {"dependency": dependency, "owners": []}
@@ -419,7 +670,7 @@ def cache_acquire(root, dependency, owner, spec):
         write(p, db)
 
 
-def analyze(output, spec, metric, direction):
+def analyze(output, spec, metric, direction, execution=None):
     p = output / "analysis.json"
     data = read(p, {})
     required = (
@@ -462,10 +713,49 @@ def analyze(output, spec, metric, direction):
     if diag.get("loss", 0) > 0 and diag.get("gradient_norm", 1) < 1e-10:
         facts.append("nonzero loss with near-zero gradient")
     budget = data.get("actual_budget", {})
-    if budget.get("optimizer_steps", 0) < spec.get("params", {}).get(
-        "training_budget", 0
-    ):
+    try:
+        optimizer_steps = int(budget.get("optimizer_steps", 0))
+    except (TypeError, ValueError):
+        optimizer_steps = 0
+    if optimizer_steps < spec.get("params", {}).get("training_budget", 0):
         questions.append("effective optimizer steps below planned budget")
+    execution_evidence = None
+    if execution is not None:
+        stages = execution.get("stages", [])
+        codes = execution.get("codes", {})
+        curve_has_update = any(
+            isinstance(row.get("step"), (int, float)) and row["step"] > 0
+            for row in curve
+        )
+        training_ok = "train" in stages and codes.get("train") == 0
+        update_ok = optimizer_steps > 0 and curve_has_update
+        validation_path = Path(execution.get("validation_path", "/nonexistent"))
+        evaluation_ok = (
+            "evaluate" in stages
+            and codes.get("evaluate") == 0
+            and execution.get("validation") is not None
+            and validation_path.is_file()
+            and validation_path.stat().st_size > 0
+        )
+        execution_evidence = {
+            "formal_training_completed": training_ok,
+            "optimizer_updates": optimizer_steps,
+            "optimizer_update_evidenced": update_ok,
+            "independent_evaluation_completed": evaluation_ok,
+            "stage_codes": codes,
+            "stages": stages,
+            "validation_path": str(validation_path),
+            "validation": execution.get("validation"),
+        }
+        if not training_ok:
+            questions.append("formal training stage did not complete successfully")
+        if not update_ok:
+            questions.append("no real optimizer update was evidenced")
+        if not evaluation_ok:
+            questions.append("independent evaluation evidence is missing")
+        evidence_file = output / "execution_evidence.json"
+        execution_evidence["evidence_file"] = str(evidence_file)
+        write(evidence_file, execution_evidence)
     for flag in (
         "supervision_not_increased",
         "unexpected_gradient_reweighting",
@@ -487,6 +777,7 @@ def analyze(output, spec, metric, direction):
         causal_claims=[],
         hypothesis_status="unverified",
         data=data,
+        execution_evidence=execution_evidence,
     )
     result["summary"] = analysis_engine.summarize(data, spec, metric, direction)
     adapter = spec.get("analyzer") or spec.get("domain_analyzer")
@@ -542,17 +833,27 @@ def export(output, destination, spec, revision):
             raise ValueError("unsafe export: " + name)
         if src.resolve().parent != output.resolve():
             raise ValueError("export path escapes experiment output: " + name)
+        review_value = None
+        if name == "analysis_review.json":
+            review_value = read(src)
+            review_value.pop("data", None)
+            proof = review_value.get("execution_evidence")
+            if isinstance(proof, dict):
+                proof.pop("validation_path", None)
+                proof.pop("evidence_file", None)
         if src.suffix.lower() in (".json", ".csv", ".md", ".svg"):
-            text = src.read_text(errors="replace")
+            text = (
+                json.dumps(review_value, ensure_ascii=False)
+                if review_value is not None
+                else src.read_text(errors="replace")
+            )
             if SENSITIVE_EXPORT.search(text):
                 raise ValueError("possible undeclared subject identifier: " + name)
             if re.search(r"/(?:home|mnt|scratch|tmp|data)/[^\s\"']+", text):
                 raise ValueError("sensitive or machine-local path in export: " + name)
-        # Review contains raw sample diagnostics; export only an aggregate projection.
+        # Review contains raw sample diagnostics and local evidence paths; export only a safe aggregate projection.
         if name == "analysis_review.json":
-            value = read(src)
-            value.pop("data", None)
-            write(destination / name, value)
+            write(destination / name, review_value)
         elif name == "validation.json":
             metrics = read(src)
             if (
@@ -612,15 +913,16 @@ def export(output, destination, spec, revision):
 
 
 def contract(root, config):
-    db = read(root / "experiment_registry.json", {})
-    evidence = read(root / "completion_evidence.json", {})
+    db = read(paths.internal_path(root, "experiment_registry.json"), {})
+    evidence = read(paths.internal_path(root, "completion_evidence.json"), {})
     missing = []
+    verified_training = False
     matrix = config.get("experiment_matrix", [])
     if not matrix or any(
         e not in db or db[e]["status"] not in ("succeeded", "failed") for e in matrix
     ):
         missing.append("matrix")
-    hypotheses = read(root / "hypotheses.json", {})
+    hypotheses = read(paths.internal_path(root, "hypotheses.json"), {})
     if config.get("task_type", "research") == "research":
         wanted = {row["hypothesis_id"] for row in db.values()}
         if not wanted:
@@ -652,7 +954,10 @@ def contract(root, config):
         words = re.findall(r"[\w-]+", normalized)
         if len(content.strip()) < 100 or len(set(words)) < 8 or normalized in ("todo", "tbd", "n/a"):
             missing.append(check)
-        if not (root / "artifacts" / "reports" / name).is_file():
+        if not (
+            (root / "reports" / name).is_file()
+            or (root / "artifacts" / "reports" / name).is_file()
+        ):
             missing.append("export:" + check)
     for check in CHECKS[1:]:
         refs = evidence.get(check, [])
@@ -667,8 +972,12 @@ def contract(root, config):
     for row in db.values():
         for attempt in row["attempts"]:
             if attempt["status"] in ("succeeded", "failed"):
-                dest = Path(row["result_directory"]) / f"attempt-{attempt['attempt']}"
-                if not (dest / "export_manifest.json").is_file():
+                base = Path(row["result_directory"])
+                candidates = (
+                    base / f"attempt-{attempt['attempt']:03d}",
+                    base / f"attempt-{attempt['attempt']}",
+                )
+                if not any((dest / "export_manifest.json").is_file() for dest in candidates):
                     missing.append("export:" + row["experiment_id"])
         if row["status"] == "running":
             missing.append(row["experiment_id"] + ":running")
@@ -676,6 +985,37 @@ def contract(root, config):
             review = row["attempts"][-1]["result"].get("research_review", {})
             if review.get("missing", ["analysis"]) or review.get("unresolved"):
                 missing.append(row["experiment_id"] + ":analysis")
+        for attempt in row["attempts"]:
+            if attempt.get("status") != "succeeded":
+                continue
+            proof = attempt.get("result", {}).get("research_review", {}).get("execution_evidence") or {}
+            validation_path = Path(proof.get("validation_path", "/nonexistent"))
+            evidence_file = Path(proof.get("evidence_file", "/nonexistent"))
+            try:
+                validation_path.resolve(strict=True).relative_to(root.resolve())
+                evidence_file.resolve(strict=True).relative_to(root.resolve())
+                validation_exists = validation_path.is_file() and validation_path.stat().st_size > 0
+                saved_proof = read(evidence_file, {})
+                evidence_exists = (
+                    evidence_file.is_file()
+                    and evidence_file.stat().st_size > 0
+                    and saved_proof.get("optimizer_updates") == proof.get("optimizer_updates")
+                    and saved_proof.get("stage_codes") == proof.get("stage_codes")
+                )
+            except (OSError, ValueError):
+                validation_exists = False
+                evidence_exists = False
+            if (
+                proof.get("formal_training_completed") is True
+                and proof.get("optimizer_update_evidenced") is True
+                and proof.get("optimizer_updates", 0) > 0
+                and proof.get("independent_evaluation_completed") is True
+                and validation_exists
+                and evidence_exists
+            ):
+                verified_training = True
+    if not verified_training:
+        missing.append("training_execution")
     return sorted(set(missing))
 
 
@@ -698,7 +1038,7 @@ def supplement(root, plan, owner=None):
     if plan.get("selection_split") != "validation":
         raise ValueError("test-guided adaptation forbidden")
     with lock(root):
-        p = root / "supplemental_plans.json"
+        p = paths.internal_path(root, "supplemental_plans.json")
         plans = read(p, [])
         if owner and any(x.get("owner") == owner for x in plans):
             return
@@ -711,7 +1051,7 @@ def supplement(root, plan, owner=None):
 
 
 def report(root, config):
-    db = read(root / "experiment_registry.json", {})
+    db = read(paths.internal_path(root, "experiment_registry.json"), {})
     lines = [
         "# Research report",
         "",
@@ -797,45 +1137,29 @@ def report(root, config):
     lines += [
         "",
         "## Hypothesis decisions",
-        json.dumps(read(root / "hypotheses.json", {}), ensure_ascii=False),
+        json.dumps(read(paths.internal_path(root, "hypotheses.json"), {}), ensure_ascii=False),
     ]
-    (root / "research_report.md").write_text("\n".join(lines) + "\n")
+    paths.internal_path(root, "research_report.md").write_text("\n".join(lines) + "\n")
 
 
 def apply_updates(root, updates):
     """Model supplies structured memory changes, scheduler owns state writes."""
-    if not isinstance(updates, dict):
-        raise ValueError("research_updates must be an object")
-    allowed = set(MEMORY) - {"experiment_registry.json"} | {
-        "completion_evidence.json",
-        "analysis_report.md",
-        "ablation_report.md",
-        "hypothesis_report.md",
-        "failure_report.md",
-        "public_artifacts.json",
-    }
-    for name, value in updates.items():
-        if name not in allowed:
-            raise ValueError("unknown research update")
-        if value is None:
-            continue
-        if name.endswith(".json"):
-            if isinstance(value, str):
-                value = json.loads(value)
-            if not isinstance(value, dict):
-                raise ValueError("structured research update required")
-            write(root / name, value)
-        else:
-            if not isinstance(value, str):
-                raise ValueError("text memory update required")
-            # Append history; rollover never erases earlier findings.
-            with (root / name).open("a") as f:
-                f.write("\n" + value + "\n")
+    root = Path(root)
+    issues = []
+    normalized = protocol.validate_updates(updates, issues, require_all=False)
+    if issues:
+        raise protocol.OutputValidationError(issues)
+    changes = {name: value for name, value in normalized.items() if value is not None}
+    if not changes:
+        return
+    initialize_memory(root)
+    with lock(root):
+        _commit_memory(root, changes)
 
 
 def release_caches(root, owner):
     with lock(root):
-        p = root / "cache_dependencies.json"
+        p = paths.internal_path(root, "cache_dependencies.json")
         db = read(p, {})
         for row in db.values():
             row["owners"] = [x for x in row["owners"] if x != owner]
@@ -844,7 +1168,16 @@ def release_caches(root, owner):
 
 def verify_snapshot(path):
     manifest = read(path / "manifest.json")
-    if not manifest or digest(manifest["files"]) != manifest["revision"]:
+    if not manifest:
+        raise ValueError("invalid snapshot manifest")
+    legacy_revision = digest(manifest["files"])
+    reference_revision = digest(
+        {
+            "files": manifest["files"],
+            "historical_references": manifest.get("historical_references", []),
+        }
+    )
+    if manifest["revision"] not in (legacy_revision, reference_revision):
         raise ValueError("invalid snapshot manifest")
     for name, (sha, executable) in manifest["files"].items():
         p = path / name
@@ -857,11 +1190,11 @@ def verify_snapshot(path):
 
 
 def abort_dispatch(root, reason):
-    transaction = read(root / "dispatch.json")
+    transaction = read(paths.internal_path(root, "dispatch.json"))
     if not transaction:
         return
     registry = Registry(root)
-    db = read(root / "experiment_registry.json", {})
+    db = read(paths.internal_path(root, "experiment_registry.json"), {})
     for eid, row in db.items():
         for a in row["attempts"]:
             if a["status"] == "running" and Path(a["owner"]).parent == Path(
@@ -871,18 +1204,18 @@ def abort_dispatch(root, reason):
                     eid, a["attempt"], {"error": "dispatch_failed", "detail": reason}
                 )
                 release_caches(root, a["owner"])
-                Snapshots(root / "code_versions").release(
+                Snapshots(paths.snapshot_store(read(paths.internal_path(root, "config.json"), {}), root)).release(
                     row["code_revision"], str(Path(a["owner"]) / "src")
                 )
-    write(root / "dispatch_failure.json", dict(transaction=transaction, reason=reason))
-    (root / "dispatch.json").unlink()
+    write(paths.internal_path(root, "dispatch_failure.json"), dict(transaction=transaction, reason=reason))
+    (paths.internal_path(root, "dispatch.json")).unlink()
 
 
 def export_reports(root):
-    destination = root / "artifacts" / "reports"
+    destination = root / "reports"
     destination.mkdir(parents=True, exist_ok=True)
     manifest = {}
-    approval = read(root / "public_artifacts.json", {})
+    approval = update_value(root, "public_artifacts.json", {}) or {}
     for name in (
         "research_report.md",
         "analysis_report.md",
@@ -890,7 +1223,7 @@ def export_reports(root):
         "hypothesis_report.md",
         "failure_report.md",
     ):
-        p = root / name
+        p = paths.internal_path(root, name)
         generated = name == "research_report.md"
         approved = approval.get(name) == {
             "aggregate_only": True,
@@ -898,15 +1231,47 @@ def export_reports(root):
         }
         if (
             (generated or approved)
-            and p.is_file()
-            and not p.is_symlink()
-            and p.stat().st_size < 10 * 1024**2
         ):
-            content = p.read_text(errors="replace")
+            content = update_value(root, name) if not generated else None
+            if content is None and p.is_file() and not p.is_symlink():
+                content = p.read_text(errors="replace")
+            if not isinstance(content, str) or len(content.encode()) >= 10 * 1024**2:
+                continue
             if SENSITIVE_EXPORT.search(content) or re.search(
                 r"/(?:home|mnt|scratch|tmp|data)/[^\s\"']+", content
             ):
-                raise ValueError("unsafe research report export: " + name)
-            shutil.copyfile(p, destination / name)
+                continue
+            (destination / name).write_text(content)
             manifest[name] = filehash(destination / name)
-    write(destination / "export_manifest.json", manifest)
+    current_manifest = read(destination / "export_manifest.json", {}) or {}
+    current_manifest.update(manifest)
+    write(destination / "export_manifest.json", current_manifest)
+
+
+def export_comparison(root):
+    """Publish only registry labels and aggregate numeric validation metrics."""
+    destination = Path(root) / "reports"
+    destination.mkdir(parents=True, exist_ok=True)
+    db = read(paths.internal_path(Path(root), "experiment_registry.json"), {}) or {}
+    metrics = sorted({key for row in db.values() for key, value in row.get("metrics", {}).items() if type(value) in (int, float) and math.isfinite(value)})
+    lines = ["# Experiment comparison", "", "Aggregate validation metrics exported by the Agent.", ""]
+    if metrics:
+        lines.append("| Experiment | Method | Variant | Seed | Status | " + " | ".join(metrics) + " |")
+        lines.append("|---|---|---|---:|---|" + "|".join("---:" for _ in metrics) + "|")
+        for row in sorted(db.values(), key=lambda item: item.get("display_name", item["experiment_id"])):
+            values = [row.get("metrics", {}).get(key, "") for key in metrics]
+            lines.append(
+                "| " + " | ".join(str(value).replace("|", "\\|") for value in (
+                    row.get("display_name", row["experiment_id"]), row.get("method", ""),
+                    row.get("identity", {}).get("variant", ""), row.get("seed", ""),
+                    row.get("status", ""), *values,
+                )) + " |"
+            )
+    else:
+        lines.append("No aggregate validation metrics have been recorded.")
+    path = destination / "experiment-comparison.md"
+    path.write_text("\n".join(lines) + "\n")
+    manifest_path = destination / "export_manifest.json"
+    manifest = read(manifest_path, {}) or {}
+    manifest[path.name] = filehash(path)
+    write(manifest_path, manifest)

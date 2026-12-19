@@ -1,0 +1,22 @@
+"""Illustrative generated evaluate.py contract; use only the configured validation split."""
+
+import json
+import os
+from pathlib import Path
+
+
+LAB_DIR = Path(os.environ["LAB_DIR"]).resolve()
+job = json.loads((LAB_DIR / "job.json").read_text())
+checkpoint = LAB_DIR / "best.ckpt"
+if not checkpoint.is_file():
+    raise FileNotFoundError(checkpoint)
+
+# Load the checkpoint and compute only the task's predeclared validation metrics.
+# Replace this placeholder with the project's actual evaluator.
+validation = None
+if validation is not None:
+    if not isinstance(validation, dict) or not validation:
+        raise ValueError("validation metrics must be a non-empty object")
+    (LAB_DIR / "validation.json").write_text(
+        json.dumps(validation, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
+    )
