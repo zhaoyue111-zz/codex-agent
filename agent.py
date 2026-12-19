@@ -504,26 +504,30 @@ def logs(
             text = eventlog.format_record(record, color=color_mode, raw=raw)
             print(text, flush=True)
 
-    # Stable source order is scheduler, Codex, worker, train, evaluate; each reader
-    # independently preserves its original record order.
-    while True:
-        sources = _log_sources(root, source)
-        for name, path in sources:
-            reader = readers.get(path)
-            if reader is None:
-                reader = readers[path] = eventlog.IncrementalLineReader(path, tail=tail)
-                lines = reader.initial()
-            else:
-                lines = reader.poll()
-            emit(name, path, lines)
-        if omitted:
-            for path in sorted(omitted):
-                count = omitted.pop(path)
-                if count:
-                    print(f"[…省略 {count} 条常规输出；完整记录见 {path.relative_to(root)}，使用 --source {omitted_sources.pop(path, path.stem)} --raw 查询]", flush=True)
-        if not follow:
-            return
-        time.sleep(0.5)
+    try:
+        # Stable source order is scheduler, Codex, worker, train, evaluate; each reader
+        # independently preserves its original record order.
+        while True:
+            sources = _log_sources(root, source)
+            for name, path in sources:
+                reader = readers.get(path)
+                if reader is None:
+                    reader = readers[path] = eventlog.IncrementalLineReader(path, tail=tail)
+                    lines = reader.initial()
+                else:
+                    lines = reader.poll()
+                emit(name, path, lines)
+            if omitted:
+                for path in sorted(omitted):
+                    count = omitted.pop(path)
+                    if count:
+                        print(f"[…省略 {count} 条常规输出；完整记录见 {path.relative_to(root)}，使用 --source {omitted_sources.pop(path, path.stem)} --raw 查询]", flush=True)
+            if not follow:
+                return
+            time.sleep(0.5)
+    finally:
+        for reader in readers.values():
+            reader.close()
 
 
 def experiment_rows():
@@ -613,8 +617,12 @@ def main():
     migrate.add_argument("--execute", action="store_true", help="执行已显示的迁移计划")
     migrate.add_argument("--json", action="store_true")
     migrate.add_argument("--project-map", help="显式映射旧绝对项目路径 NEW；格式 OLD=NEW，仅匹配该一条路径")
-    doctor = commands.add_parser("doctor", help="只读检查本机安装、路径和 Codex 参数")
-    doctor.add_argument("--smoke", action="store_true", help="显式执行一次真实 Codex 只读调用")
+    doctor = commands.add_parser(
+        "doctor",
+        help="只读检查本机安装、路径和 Codex 参数；自修复目前只生成候选补丁",
+        description="维护会话当前只会保存并验证候选补丁，不会自动部署修复。",
+    )
+    doctor.add_argument("--smoke", action="store_true", help="显式执行一次真实 Codex 只读调用，使用生产 schema 和调用参数")
     for action in ("start", "status", "logs", "stop", "resume", "list", "init"):
         command = commands.add_parser(action)
         if action != "list":

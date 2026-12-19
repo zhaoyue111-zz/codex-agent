@@ -61,6 +61,20 @@ class IncrementalLineReader:
         self._stream = None
         self.mtime_ns = None
         self._anchor = b""
+        self.closed = False
+
+    def close(self):
+        if self._stream is not None:
+            self._stream.close()
+            self._stream = None
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+        return False
 
     def _capture_anchor(self):
         if not self._stream or self.offset <= 0:
@@ -310,7 +324,7 @@ def normalize_text(raw: bytes, *, source: str, task: str, path: Path, seq: int) 
 def format_record(record: dict, *, color: str = "never", raw: bool = False, limit: int = 6000) -> str:
     body = record.get("raw", "") if raw else str(record.get("body", ""))
     body = sanitize_terminal(body)
-    if len(body) > limit and (
+    if not raw and len(body) > limit and (
         record.get("source") in ("train", "evaluate", "worker")
         or record.get("stage") in ("train", "evaluate")
     ):

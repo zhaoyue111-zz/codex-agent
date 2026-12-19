@@ -9,9 +9,11 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 import lab
 import paths
+import protocol
 
 
 def inspect(*, smoke=False):
@@ -62,28 +64,46 @@ def inspect(*, smoke=False):
         capabilities = None
         add("config", False, f"{type(exc).__name__}: {exc}")
     add("pytest", bool(shutil.which("pytest") or _module_exists("pytest")), "pytest available for local regressions")
+    add("maintenance_auto_repair", True, "partial self-repair only: candidate patches are saved for review; no automatic deployment")
     if smoke:
         if not capabilities:
             add("codex_smoke", False, "skipped because CLI capability checks failed")
+        elif "--output-schema" not in capabilities["exec_help"]:
+            add("codex_smoke", False, "CLI lacks --output-schema; production schema cannot be exercised")
+        elif "read-only" not in capabilities["exec_help"]:
+            add("codex_smoke", False, "CLI help does not advertise the read-only sandbox; no call was attempted")
         else:
-            command = [config.get("codex", "codex"), "exec"]
-            help_text = capabilities["exec_help"]
-            if "--sandbox" in help_text:
-                command.extend(["--sandbox", "read-only"])
-            if config.get("model") and "--model" in help_text:
-                command.extend(["--model", config["model"]])
-            if config.get("reasoning_effort") and "-c, --config" in help_text:
-                command.extend(["-c", "model_reasoning_effort=\"" + config["reasoning_effort"] + "\""])
-            if "--json" in help_text:
-                command.append("--json")
-            if "--skip-git-repo-check" in help_text:
-                command.append("--skip-git-repo-check")
-            command.append("-")
             try:
-                run = subprocess.run(command, input="Reply with the single word OK.\n", cwd=paths.SOURCE, capture_output=True, text=True, timeout=90)
-                add("codex_smoke", run.returncode == 0, f"exit={run.returncode}; output omitted")
+                smoke_config = lab.normalize_config(config)
+                project = Path(smoke_config["project"]).expanduser()
+                if not project.is_absolute():
+                    project = (config_file.parent / project).resolve()
+                if not project.is_dir():
+                    raise ValueError(f"configured research cwd is unavailable: {project}")
+                with tempfile.TemporaryDirectory(prefix="codex-agent-doctor-") as temporary:
+                    folder = Path(temporary)
+                    command, _requested_model = lab.codex_command(
+                        smoke_config,
+                        {"session": None, "history": [], "repairs": 0},
+                        folder,
+                        capabilities,
+                        sandbox="read-only",
+                    )
+                    nullable_updates = {name: None for name in protocol.UPDATE_FIELDS}
+                    prompt = json.dumps({
+                        "analysis": "Read-only doctor schema smoke response.",
+                        "jobs": [],
+                        "research_updates": nullable_updates,
+                    }, ensure_ascii=False)
+                    run = subprocess.run(command, input=prompt, cwd=project, capture_output=True, text=True, timeout=90)
+                    if run.returncode == 0:
+                        answer = lab.read(folder / "answer.json")
+                        protocol.validate_answer(answer)
+                    add("codex_smoke", run.returncode == 0, f"production command/schema used; exit={run.returncode}; output omitted")
             except subprocess.TimeoutExpired:
                 add("codex_smoke", False, "timed out after 90 seconds")
+            except (OSError, ValueError, protocol.OutputValidationError, lab.CodexCapabilityError) as exc:
+                add("codex_smoke", False, f"{type(exc).__name__}: {exc}")
     return {"ok": all(item["ok"] for item in checks), "smoke_requested": smoke, "checks": checks}
 
 
@@ -94,7 +114,7 @@ def _module_exists(name):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="codex-agent doctor")
-    parser.add_argument("--smoke", action="store_true", help="explicitly make one real read-only Codex model call")
+    parser.add_argument("--smoke", action="store_true", help="explicitly make one read-only Codex call using the production schema and command builder")
     args = parser.parse_args(argv)
     result = inspect(smoke=args.smoke)
     print(json.dumps(result, ensure_ascii=False, indent=2))

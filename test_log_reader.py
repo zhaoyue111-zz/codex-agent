@@ -59,6 +59,7 @@ class LogReaderRegressionTests(unittest.TestCase):
         split = encoded.index("中文".encode()) + 1
         path.write_bytes(encoded[:split])
         reader = eventlog.IncrementalLineReader(path, tail=10)
+        self.addCleanup(reader.close)
         self.assertEqual(reader.initial(), [])
         self.assertEqual(reader.poll(), [])
         with path.open("ab") as stream:
@@ -72,6 +73,7 @@ class LogReaderRegressionTests(unittest.TestCase):
         path = self.root / "scheduler.log"
         path.write_text("old-1\n")
         reader = eventlog.IncrementalLineReader(path, tail=10)
+        self.addCleanup(reader.close)
         self.assertEqual(reader.initial(), [b"old-1"])
         rotated = path.with_suffix(".log.1")
         path.rename(rotated)
@@ -84,6 +86,7 @@ class LogReaderRegressionTests(unittest.TestCase):
         path = self.root / "scheduler.log"
         path.write_text("first-record-long\n")
         reader = eventlog.IncrementalLineReader(path, tail=10)
+        self.addCleanup(reader.close)
         reader.initial()
         path.write_text("new\n")
         self.assertEqual(reader.poll(), [b"new"])
@@ -92,9 +95,18 @@ class LogReaderRegressionTests(unittest.TestCase):
         path = self.root / "scheduler.log"
         path.write_text("old record\n")
         reader = eventlog.IncrementalLineReader(path, tail=10)
+        self.addCleanup(reader.close)
         self.assertEqual(reader.initial(), [b"old record"])
         path.write_text("replacement record is longer than old record\n")
         self.assertEqual(reader.poll(), [b"replacement record is longer than old record"])
+
+    def test_incremental_reader_supports_context_manager_close(self):
+        path = self.calls / "events.jsonl"
+        path.write_text("one\n")
+        with eventlog.IncrementalLineReader(path, tail=10) as reader:
+            self.assertEqual(reader.initial(), [b"one"])
+            self.assertFalse(reader.closed)
+        self.assertTrue(reader.closed)
 
     def test_structured_final_message_displays_analysis_and_retains_raw_json(self):
         answer = json.dumps({"analysis": "可读的中文分析", "jobs": [], "research_updates": {}}, ensure_ascii=False)

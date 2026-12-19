@@ -104,8 +104,19 @@ def validate_job(job, index, issues):
             _issue(issues, f"{prefix}.{name}", "contains characters unsafe for experiment display names", "letters, numbers, dot, underscore, dash")
     if "seed" in job and (type(job["seed"]) is not int or job["seed"] < 0):
         _issue(issues, f"{prefix}.seed", "must be a non-negative integer", "integer >= 0")
+    if "params" in job and isinstance(job["params"], str):
+        try:
+            restored_params = json.loads(job["params"])
+        except ValueError as exc:
+            _issue(issues, f"{prefix}.params", f"invalid JSON parameter object: {exc}", "a JSON string encoding an object")
+            restored_params = None
+        if isinstance(restored_params, dict):
+            job = dict(job)
+            job["params"] = restored_params
+        elif restored_params is not None:
+            _issue(issues, f"{prefix}.params", "decoded JSON value must be an object", "a JSON string encoding an object")
     if "params" in job and not isinstance(job["params"], dict):
-        _issue(issues, f"{prefix}.params", "must be an object", "JSON object")
+        _issue(issues, f"{prefix}.params", "must be an object or a JSON-encoded object", "JSON object")
     _check_json(job, prefix, issues)
     dependencies = job.get("cache_dependencies", [])
     if not isinstance(dependencies, list):

@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -84,6 +86,116 @@ class MigrationTests(unittest.TestCase):
         index = research.read(target.parents[2] / "code-versions" / "index.json", {})
         owners = index[revision]["owners"]
         self.assertIn(str(target / "round-001/job-0/src"), owners)
+
+    def test_execute_rechecks_activity_after_plan_before_publishing(self):
+        scheduler_lock = paths.internal_path(self.run, "scheduler.lock")
+        scheduler_lock.parent.mkdir(parents=True, exist_ok=True)
+        scheduler_lock.touch()
+        plan = migration.plan(self.run)
+        active_scheduler = scheduler_lock.open("a")
+        import fcntl
+        fcntl.flock(active_scheduler, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with self.assertRaisesRegex(ValueError, "active|running|scheduler"):
+                migration.execute(plan)
+        finally:
+            fcntl.flock(active_scheduler, fcntl.LOCK_UN)
+            active_scheduler.close()
+        self.assertFalse(Path(plan["target"]).exists())
+
+    def test_execute_rechecks_supervisor_after_plan_before_publishing(self):
+        supervisor_lock = paths.internal_path(self.run, "supervisor.lock")
+        supervisor_lock.parent.mkdir(parents=True, exist_ok=True)
+        supervisor_lock.touch()
+        plan = migration.plan(self.run)
+        active_supervisor = supervisor_lock.open("a")
+        import fcntl
+        fcntl.flock(active_supervisor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with self.assertRaisesRegex(ValueError, "supervisor"):
+                migration.execute(plan)
+        finally:
+            fcntl.flock(active_supervisor, fcntl.LOCK_UN)
+            active_supervisor.close()
+        self.assertFalse(Path(plan["target"]).exists())
+
+    def test_original_task_resume_is_blocked_while_migration_owns_guard(self):
+        guard_path = paths.internal_path(self.run, "migration.lock")
+        guard_path.touch()
+        guard = guard_path.open("a")
+        import fcntl
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with patch("lab._run_scheduler") as scheduler:
+                lab.run(self.run, True)
+            scheduler.assert_not_called()
+        finally:
+            fcntl.flock(guard, fcntl.LOCK_UN)
+            guard.close()
+
+    def test_snapshot_index_merge_serializes_with_concurrent_owner_acquire(self):
+        plan = migration.plan(self.run)
+        project_target = paths.resolve_project(self.project, plan["project_display"])
+        snapshot_target = project_target / "code-versions"
+        revision = plan["snapshot_revisions"][0]
+        migration._copy_snapshot(plan["snapshot_source"], snapshot_target, revision)
+        snapshot_target.mkdir(parents=True, exist_ok=True)
+        lab.write(snapshot_target / "index.json", {
+            revision: {"owners": ["preexisting-owner"], "bytes": 1, "rebuildable": False}
+        })
+        target_run = paths.task_run_path(project_target, plan["task_slug"], plan["run_id"])
+        index_path = snapshot_target / "index.json"
+        reached_merge_read = threading.Event()
+        continue_merge = threading.Event()
+        acquire_started = threading.Event()
+        original_read = migration.research.read
+
+        def controlled_read(path, default=None):
+            value = original_read(path, default)
+            if (
+                Path(path) == index_path
+                and threading.current_thread().name == "migration-index-merge"
+            ):
+                reached_merge_read.set()
+                if not continue_merge.wait(3):
+                    raise TimeoutError("test did not release snapshot merge")
+            return value
+
+        errors = []
+
+        def merge():
+            try:
+                migration._merge_snapshot_index(plan, snapshot_target, target_run)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def acquire():
+            acquire_started.set()
+            try:
+                research.Snapshots(snapshot_target).acquire(
+                    self.project, "concurrent-acquire-owner", {"min_free_gib": 0}
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch("migration.research.read", side_effect=controlled_read):
+            first = threading.Thread(target=merge, name="migration-index-merge")
+            first.start()
+            self.assertTrue(reached_merge_read.wait(2))
+            second = threading.Thread(target=acquire, name="snapshot-acquire")
+            second.start()
+            self.assertTrue(acquire_started.wait(2))
+            time.sleep(0.05)
+            continue_merge.set()
+            first.join(3)
+            second.join(3)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(errors, [])
+        owners = research.read(index_path)[revision]["owners"]
+        self.assertIn("preexisting-owner", owners)
+        self.assertIn("concurrent-acquire-owner", owners)
+        self.assertIn(str(target_run / "round-001/job-0/src"), owners)
 
     def test_published_interruption_merges_owners_without_losing_existing_refs(self):
         plan = migration.plan(self.run)

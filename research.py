@@ -529,7 +529,7 @@ class Registry:
         self.root = Path(root)
         memory(self.root)
 
-    def attempt(self, spec, revision, owner):
+    def attempt(self, spec, revision, owner, *, output_root=None, artifact_root=None):
         for key in (
             "method",
             "variant",
@@ -601,12 +601,21 @@ class Registry:
                 row["display_names"].append(display)
             row["display_name"] = display
             n = len(row["attempts"]) + 1
-            row["attempts"].append({
+            attempt = {
                 "attempt": n,
                 "owner": owner,
                 "status": "running",
                 "display_name": display,
-            })
+            }
+            identity_suffix = row["identity_hash"][:16]
+            readable = slug(display)[:48].rstrip("-") or "experiment"
+            directory_name = f"{readable}--{identity_suffix}"
+            attempt_name = f"attempt-{n:03d}"
+            output_root = Path(output_root) if output_root is not None else self.root / "experiments"
+            artifact_root = Path(artifact_root) if artifact_root is not None else self.root / "reports" / "experiments"
+            attempt["output_directory"] = str(output_root / directory_name / attempt_name)
+            attempt["artifact_directory"] = str(artifact_root / directory_name / attempt_name)
+            row["attempts"].append(attempt)
             row["attempts"][-1]["started_at"] = time.time()
             row["status"] = "running"
             write(p, db)
@@ -948,16 +957,34 @@ def contract(root, config):
         "failure_analysis": "failure_report.md",
         "hypothesis_testing": "hypothesis_report.md",
     }
+    export_manifest = read(Path(root) / "reports" / "export_manifest.json", {}) or {}
+    has_versioned_memory = (Path(root) / ".internal" / "memory" / "current").is_symlink()
     for check, name in report_files.items():
-        content = (root / name).read_text() if (root / name).is_file() else ""
+        content = update_value(root, name, "")
+        if not has_versioned_memory and (not isinstance(content, str) or not content.strip()):
+            legacy = paths.internal_path(root, name)
+            content = legacy.read_text(errors="replace") if legacy.is_file() else ""
         normalized = content.strip().lower()
         words = re.findall(r"[\w-]+", normalized)
         if len(content.strip()) < 100 or len(set(words)) < 8 or normalized in ("todo", "tbd", "n/a"):
             missing.append(check)
-        if not (
-            (root / "reports" / name).is_file()
-            or (root / "artifacts" / "reports" / name).is_file()
-        ):
+        published = next((path for path in (
+            Path(root) / "reports" / name,
+            Path(root) / "artifacts" / "reports" / name,
+        ) if path.is_file() and not path.is_symlink()), None)
+        published_ok = False
+        if published is not None:
+            published_text = published.read_text(errors="replace")
+            published_words = set(re.findall(r"[\w-]+", published_text.strip().lower()))
+            published_ok = (
+                len(published_text.strip()) >= 100
+                and len(published_words) >= 8
+                and published_text.strip().lower() not in ("todo", "tbd", "n/a")
+                and published_text == content
+                and (published == Path(root) / "artifacts" / "reports" / name
+                     or export_manifest.get(name) == filehash(published))
+            )
+        if not published_ok:
             missing.append("export:" + check)
     for check in CHECKS[1:]:
         refs = evidence.get(check, [])
@@ -972,11 +999,14 @@ def contract(root, config):
     for row in db.values():
         for attempt in row["attempts"]:
             if attempt["status"] in ("succeeded", "failed"):
-                base = Path(row["result_directory"])
-                candidates = (
-                    base / f"attempt-{attempt['attempt']:03d}",
-                    base / f"attempt-{attempt['attempt']}",
-                )
+                if attempt.get("artifact_directory"):
+                    candidates = (Path(attempt["artifact_directory"]),)
+                else:
+                    base = Path(row["result_directory"])
+                    candidates = (
+                        base / f"attempt-{attempt['attempt']:03d}",
+                        base / f"attempt-{attempt['attempt']}",
+                    )
                 if not any((dest / "export_manifest.json").is_file() for dest in candidates):
                     missing.append("export:" + row["experiment_id"])
         if row["status"] == "running":

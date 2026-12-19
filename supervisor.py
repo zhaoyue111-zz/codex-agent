@@ -119,7 +119,7 @@ def _fault_class(state, root):
         return "disk_full"
     if exception == "FileNotFoundError" and any(word in message for word in ("dataset", "weight", "checkpoint", "/data/", "/mnt/")):
         return "missing_research_data"
-    if any(word in message for word in ("quota", "rate limit", "429")):
+    if any(word in message for word in ("quota", "usage limit", "rate limit", "429")):
         return "quota"
     if any(word in message for word in ("connection reset", "connection refused", "timed out", "network")):
         return "network"
@@ -197,6 +197,21 @@ def _retry_deadline(state, config, category, now):
 
 def supervise(root, poll_seconds=1.0):
     root = Path(root).resolve()
+    migration_guard_path = paths.internal_path(root, "migration.lock")
+    migration_guard_path.parent.mkdir(parents=True, exist_ok=True)
+    with migration_guard_path.open("a") as migration_guard:
+        try:
+            fcntl.flock(migration_guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        try:
+            return _supervise_under_guard(root, poll_seconds)
+        finally:
+            fcntl.flock(migration_guard, fcntl.LOCK_UN)
+
+
+def _supervise_under_guard(root, poll_seconds=1.0):
+    root = Path(root).resolve()
     lock_path = paths.internal_path(root, "supervisor.lock")
     with lock_path.open("a") as own_lock:
         try:
@@ -224,6 +239,20 @@ def supervise(root, poll_seconds=1.0):
             config = _read(paths.internal_path(root, "config.json"), {}) or {}
             budget = int(config.get("supervisor_restart_budget", 2))
             fingerprint = _fingerprint(state)
+            category = _fault_class(state, root)
+            if category in ("auth_or_permission", "disk_full", "missing_research_data", "user_stop"):
+                detail = {
+                    "auth_or_permission": "check Codex authentication and filesystem permissions, then resume",
+                    "disk_full": "free disk space before resuming; no automatic cleanup was attempted",
+                    "missing_research_data": "restore the configured local data or checkpoint path before resuming",
+                    "user_stop": "user interruption was recorded; resume explicitly when ready",
+                }[category]
+                _append(paths.internal_path(root, "recovery.jsonl"), {
+                    "time": time.time(), "action": "pause_nonrecoverable", "category": category,
+                    "fingerprint": fingerprint, "phase": state.get("phase"), "detail": detail,
+                })
+                _pause(root, state, "scheduler_fault_" + category, detail)
+                return
             fingerprints = ledger.setdefault("fingerprints", [])
             repetitions = sum(item == fingerprint for item in fingerprints)
             if repetitions:
@@ -232,7 +261,6 @@ def supervise(root, poll_seconds=1.0):
                     "time": time.time(), "action": "fuse", "fingerprint": fingerprint,
                     "phase": state.get("phase"), "reason": detail,
                 })
-                category = _fault_class(state, root)
                 if category == "scheduler_code_defect":
                     maintenance_budget = int(config.get("maintenance_repair_budget", 0))
                     if maintenance_budget:
@@ -242,7 +270,6 @@ def supervise(root, poll_seconds=1.0):
                 else:
                     _pause(root, state, "scheduler_fault_" + category, detail)
                 return
-            category = _fault_class(state, root)
             if category in ("network", "quota"):
                 now = time.time()
                 wait_until = ledger.get("wait_until") if ledger.get("wait_fingerprint") == fingerprint else None

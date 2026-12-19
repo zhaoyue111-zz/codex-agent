@@ -48,8 +48,8 @@
             "minLength": 1
           },
           "params": {
-            "type": "object",
-            "additionalProperties": true
+            "type": "string",
+            "description": "JSON encoding of the parameters object; the Agent validates and restores it to an object"
           },
           "dataset_split_hash": {
             "type": "string",
@@ -222,25 +222,17 @@
         },
         "hypotheses.json": {
           "type": [
-            "object",
+            "string",
             "null"
           ],
-          "additionalProperties": {
-            "type": "object",
-            "additionalProperties": true
-          }
+          "description": "JSON encoding of the hypotheses object; the Agent validates and restores it"
         },
         "completion_evidence.json": {
           "type": [
-            "object",
+            "string",
             "null"
           ],
-          "additionalProperties": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
+          "description": "JSON encoding of the completion evidence object; the Agent validates and restores it"
         },
         "analysis_report.md": {
           "type": [
@@ -268,25 +260,10 @@
         },
         "public_artifacts.json": {
           "type": [
-            "object",
+            "string",
             "null"
           ],
-          "additionalProperties": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "aggregate_only",
-              "contains_sensitive_data"
-            ],
-            "properties": {
-              "aggregate_only": {
-                "const": true
-              },
-              "contains_sensitive_data": {
-                "const": false
-              }
-            }
-          }
+          "description": "JSON encoding of the approved public report map; the Agent validates and restores it"
         }
       }
     }

@@ -135,6 +135,16 @@ def plan(source, project_map=None):
                 conflicts.append(f"ambiguous duplicate internal file: {root_file} and {hidden_file}")
     if lab.running(source):
         conflicts.append("scheduler lock is active")
+    supervisor_lock = paths.internal_path(source, "supervisor.lock")
+    if supervisor_lock.exists():
+        with supervisor_lock.open("a") as stream:
+            try:
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                conflicts.append("supervisor lock is active")
+            else:
+                fcntl.flock(stream, fcntl.LOCK_UN)
     for folder_name in state.get("folders", []):
         lock = Path(folder_name) / "lock"
         if lock.is_file():
@@ -271,8 +281,9 @@ def _remap_value(value, old_root, new_root, key=None):
 
 def _file_manifest(root):
     result = {}
+    transient_locks = {"scheduler.lock", "supervisor.lock", "migration.lock", "dispatch.lock"}
     for path in Path(root).rglob("*"):
-        if path.is_file() and not path.is_symlink():
+        if path.is_file() and not path.is_symlink() and path.name not in transient_locks:
             rel = path.relative_to(root).as_posix()
             result[rel] = research.filehash(path)
     return result
@@ -455,12 +466,62 @@ def _prepare_staging(source, staging, target, config, revisions, project_source)
     lab.write(progress, {"source": str(source), "target": str(target), "stage": "copied", "created_at": time.time()})
 
 
+def _activity_conflicts(source):
+    source = Path(source)
+    conflicts = []
+    if lab.running(source):
+        conflicts.append("scheduler is running")
+    state = research.read(paths.internal_path(source, "state.json"), {}) or {}
+    supervisor_lock = paths.internal_path(source, "supervisor.lock")
+    if supervisor_lock.exists():
+        with supervisor_lock.open("a") as stream:
+            try:
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                conflicts.append("supervisor is running")
+            else:
+                fcntl.flock(stream, fcntl.LOCK_UN)
+    for folder_name in state.get("folders", []):
+        worker_lock = Path(folder_name) / "lock"
+        if not worker_lock.is_file():
+            continue
+        with worker_lock.open("a") as stream:
+            try:
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                conflicts.append(f"worker is running: {worker_lock}")
+            else:
+                fcntl.flock(stream, fcntl.LOCK_UN)
+    return conflicts
+
+
 def execute(plan_value):
     if plan_value["conflicts"]:
         raise ValueError("migration blocked: " + "; ".join(plan_value["conflicts"]))
     source = Path(plan_value["source"])
-    if _source_fingerprint(source) != plan_value["source_fingerprint"]:
-        raise ValueError("migration source changed after dry-run; generate and review a new plan")
+    migration_lock_path = paths.internal_path(source, "migration.lock")
+    migration_lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with migration_lock_path.open("a") as migration_lock:
+        import fcntl
+        try:
+            fcntl.flock(migration_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("migration already active for this source task") from exc
+        try:
+            activity = _activity_conflicts(source)
+            if activity:
+                raise ValueError("migration blocked by active task processes: " + "; ".join(activity))
+            if _source_fingerprint(source) != plan_value["source_fingerprint"]:
+                raise ValueError("migration source changed after dry-run; generate and review a new plan")
+            return _execute_locked(plan_value)
+        finally:
+            fcntl.flock(migration_lock, fcntl.LOCK_UN)
+
+
+def _execute_locked(plan_value):
+    source = Path(plan_value["source"])
     target = Path(plan_value["target"])
     staging = Path(plan_value["staging"])
     project_source = Path(plan_value["project_source"])
@@ -504,29 +565,30 @@ def _merge_snapshot_index(plan_value, snapshot_target, target_run):
     """Merge migrated owners without overwriting refs from other task runs."""
     source_index = research.read(Path(plan_value["snapshot_source"]) / "index.json", {}) or {}
     index_path = Path(snapshot_target) / "index.json"
-    target_index = research.read(index_path, {}) or {}
-    for revision in plan_value["snapshot_revisions"]:
-        source_row = source_index.get(revision)
-        if not isinstance(source_row, dict):
-            continue
-        incoming = json.loads(json.dumps(source_row))
-        owners = []
-        for owner in incoming.get("owners", []):
-            if isinstance(owner, str) and (owner == plan_value["source"] or owner.startswith(plan_value["source"] + os.sep)):
-                owner = str(target_run) + owner[len(plan_value["source"]):]
-            if owner not in owners:
-                owners.append(owner)
-        existing = target_index.get(revision, {})
-        existing = existing if isinstance(existing, dict) else {}
-        merged = dict(incoming)
-        merged.update(existing)
-        merged_owners = list(existing.get("owners", []))
-        for owner in owners:
-            if owner not in merged_owners:
-                merged_owners.append(owner)
-        merged["owners"] = merged_owners
-        target_index[revision] = merged
-    lab.write(index_path, target_index)
+    with research.lock(Path(snapshot_target)):
+        target_index = research.read(index_path, {}) or {}
+        for revision in plan_value["snapshot_revisions"]:
+            source_row = source_index.get(revision)
+            if not isinstance(source_row, dict):
+                continue
+            incoming = json.loads(json.dumps(source_row))
+            owners = []
+            for owner in incoming.get("owners", []):
+                if isinstance(owner, str) and (owner == plan_value["source"] or owner.startswith(plan_value["source"] + os.sep)):
+                    owner = str(target_run) + owner[len(plan_value["source"]):]
+                if owner not in owners:
+                    owners.append(owner)
+            existing = target_index.get(revision, {})
+            existing = existing if isinstance(existing, dict) else {}
+            merged = dict(incoming)
+            merged.update(existing)
+            merged_owners = list(existing.get("owners", []))
+            for owner in owners:
+                if owner not in merged_owners:
+                    merged_owners.append(owner)
+            merged["owners"] = merged_owners
+            target_index[revision] = merged
+        lab.write(index_path, target_index)
 
 
 def _switch_current_if_source_unchanged(plan_value, project_target, target):

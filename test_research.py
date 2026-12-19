@@ -300,7 +300,7 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(Path((output / "evaluate-marker.txt").read_text()), snapshot_source)
         self.assertFalse((snapshot_source / "train-marker.txt").exists())
         self.assertEqual(results[0]["research_review"]["post_initialization_peak"], 0.9)
-        exported = run / "reports/experiments/k0-a-seed-42/attempt-001"
+        exported = Path(job["artifact_directory"])
         self.assertTrue((exported / "curve.json").exists())
         exported_config = r.read(exported / "experiment_config.json")
         self.assertEqual(exported_config["planned"]["method"], "K0")
@@ -355,8 +355,10 @@ class ResearchTests(unittest.TestCase):
         })
         out = self.root / "out"
         out.mkdir()
-        result_directory = Path(r.read(self.root / "experiment_registry.json")[eid]["result_directory"])
-        r.export(out, result_directory / "attempt-001", self.spec, "rev")
+        artifact_directory = Path(
+            r.read(self.root / "experiment_registry.json")[eid]["attempts"][0]["artifact_directory"]
+        )
+        r.export(out, artifact_directory, self.spec, "rev")
         (self.root / "evidence.md").write_text(
             "Failure evidence: no supported positive result."
         )
