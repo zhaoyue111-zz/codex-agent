@@ -55,6 +55,10 @@ def log_event(root, message):
 
 def command_error(text):
     for kind, pattern in [
+        (
+            "configuration",
+            r"invalid[_\s-]*json[_\s-]*schema|(?:request|response|output|json|text\.format)[ _.-]*schema.{0,100}(?:invalid|unsupported|not valid)|(?:invalid|unsupported|not valid).{0,100}(?:request|response|output|json|text\.format)[ _.-]*schema|\bschema\b.{0,100}(?:invalid|unsupported|not valid)|(?:invalid|unsupported|not valid).{0,100}\bschema\b",
+        ),
         ("quota", r"usage.limit|quota|rate.limit|too many requests|\b429\b|额度耗尽"),
         (
             "auth",
@@ -410,17 +414,24 @@ def model(folder, config, state, descriptors, env):
         f"Codex exit={code} session={session} elapsed={metadata['elapsed_seconds']}s actual_model={metadata['actual_model']}",
     )
     result = {"exit": code, "session": session, "call_metadata": str(folder / "call-metadata.json")}
+    error_text = "".join(errors) + tail(stderr)
     if not clean_exit:
         result["error"] = "model_process_leak"
-    elif code or not session or not (folder / "answer.json").exists():
-        text = "".join(errors) + tail(stderr)
+    elif (
+        code
+        or not session
+        or not (folder / "answer.json").exists()
+        or (errors and command_error(error_text) == "configuration")
+    ):
         result["error"] = (
-            "model_killed" if code == -signal.SIGKILL else command_error(text)
+            "model_killed" if code == -signal.SIGKILL else command_error(error_text)
         )
         if result["error"] == "code_bug":
             result["error"] = "model_error"
         if result["error"] == "quota":
-            result["retry_at"] = reset_time(text, config["quota_seconds"])
+            result["retry_at"] = reset_time(error_text, config["quota_seconds"])
+        if error_text:
+            result["detail"] = error_text
     else:
         try:
             result["answer"] = read(folder / "answer.json")
@@ -1299,6 +1310,17 @@ def consume(root, state, config, result):
         kind = result["error"]
         if result.get("detail"):
             print(result["detail"], file=sys.stderr, flush=True)
+        if kind == "configuration":
+            detail = result.get("detail") or "Codex rejected the configured request schema"
+            clear_quota_wait(state)
+            state.update(
+                phase="paused",
+                reason="agent_configuration_error",
+                pause_detail=detail,
+            )
+            state.pop("retry_at", None)
+            log_event(root, "Codex request configuration rejected; paused without retry or response repair")
+            return
         if kind in ("model_error", "invalid_json"):
             feedback = [{
                 "path": "Codex invocation",

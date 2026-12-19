@@ -1,4 +1,6 @@
 import json
+import contextlib
+import io
 import os
 import fcntl
 from pathlib import Path
@@ -156,9 +158,75 @@ class LabTest(unittest.TestCase):
         self.assertEqual(self.state()["reason"], "auth")
         self.assertEqual(self.state()["phase"], "paused")
 
+    def test_invalid_json_schema_pauses_without_repair_or_quota_wait(self):
+        root = self.base / "schema-error-run"
+        root.mkdir()
+        folder = root / "call-001"
+        folder.mkdir()
+        (folder / "prompt.txt").write_text("schema smoke fixture\n")
+        (self.base / "research-project").mkdir()
+        detail = json.dumps({
+            "error": {
+                "code": "invalid_json_schema",
+                "param": "text.format.schema",
+                "path": "$.jobs.items.properties.supplemental.properties.selection_split",
+            },
+            "message": "Invalid JSON schema",
+        })
+        event = json.dumps({"type": "error", **json.loads(detail)})
+        script = (
+            "import sys; "
+            f"print({event!r}); "
+            f"sys.stderr.write({(detail + chr(10))!r}); "
+            "sys.exit(2)"
+        )
+        config = {
+            "project": str(self.base / "research-project"),
+            "model_seconds": 5,
+            "reasoning_effort": "medium",
+        }
+        model_state = {
+            "session": None,
+            "codex_capabilities": {"version": "fixture", "exec_help": "--output-schema"},
+        }
+        with patch(
+            "lab.codex_command",
+            return_value=([sys.executable, "-c", script], "fixture-model"),
+        ):
+            result = lab.model(folder, config, model_state, [], {})
+        self.assertEqual(result["error"], "configuration")
+        self.assertIn("text.format.schema", result["detail"])
+        self.assertIn("selection_split", result["detail"])
+
+        state = {
+            "phase": "model", "folders": [str(folder)], "session": None,
+            "retries": 2, "response_repairs": 1, "notes": [],
+            "retry_at": time.time() + 3600, "quota_timeout_pending": True,
+        }
+        with (
+            contextlib.redirect_stderr(io.StringIO()),
+            patch("lab._queue_response_correction") as correction,
+            patch("lab.wait_after_quota") as quota_wait,
+        ):
+            lab.consume(root, state, config, result)
+        self.assertEqual(state["phase"], "paused")
+        self.assertEqual(state["reason"], "agent_configuration_error")
+        self.assertEqual(state["retries"], 2)
+        self.assertEqual(state["response_repairs"], 1)
+        self.assertIn("text.format.schema", state["pause_detail"])
+        self.assertIn("selection_split", state["pause_detail"])
+        self.assertNotIn("retry_at", state)
+        self.assertNotIn("quota_timeout_pending", state)
+        self.assertNotIn("protocol_feedback", state)
+        correction.assert_not_called()
+        quota_wait.assert_not_called()
+
     def test_classification(self):
         self.assertEqual(lab.command_error("connection timed out"), "network")
         self.assertEqual(lab.command_error("invalid data"), "code_bug")
+        self.assertEqual(lab.command_error("invalid_json_schema at text.format.schema"), "configuration")
+        self.assertEqual(lab.command_error("request schema is invalid; param=text.format.schema"), "configuration")
+        self.assertEqual(lab.command_error("schema is invalid"), "configuration")
         self.assertAlmostEqual(
             lab.reset_time("unknown", 3600) - time.time(), 3600, delta=1
         )

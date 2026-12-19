@@ -69,6 +69,66 @@ class ResearchTests(unittest.TestCase):
         r.apply_updates(self.root, response["research_updates"])
         self.assertEqual(findings.read_text(), before)
 
+    def test_schema_const_and_enum_nodes_have_explicit_compatible_types(self):
+        schema = r.read(lab.HERE / "schema.json")
+        selection_split = schema["properties"]["jobs"]["items"]["properties"]["supplemental"]["properties"]["selection_split"]
+        self.assertEqual(selection_split.get("type"), "string")
+        self.assertEqual(selection_split.get("const"), "validation")
+
+        def matches(value, kind):
+            if kind == "object":
+                return isinstance(value, dict)
+            if kind == "array":
+                return isinstance(value, list)
+            if kind == "string":
+                return isinstance(value, str)
+            if kind == "integer":
+                return type(value) is int
+            if kind == "number":
+                return type(value) in (int, float)
+            if kind == "boolean":
+                return type(value) is bool
+            if kind == "null":
+                return value is None
+            return False
+
+        def visit(node, pointer="$"):
+            self.assertIsInstance(node, dict, pointer)
+            kinds = node.get("type")
+            kinds = kinds if isinstance(kinds, list) else [kinds]
+            if "const" in node or "enum" in node:
+                self.assertIsNotNone(node.get("type"), pointer)
+                values = [node["const"]] if "const" in node else node["enum"]
+                if "enum" in node:
+                    self.assertIsInstance(values, list, pointer)
+                for value in values:
+                    self.assertTrue(any(matches(value, kind) for kind in kinds), (pointer, value, kinds))
+            properties = node.get("properties")
+            if isinstance(properties, dict):
+                for name, child in properties.items():
+                    visit(child, f"{pointer}/properties/{name}")
+            items = node.get("items")
+            if isinstance(items, dict):
+                visit(items, f"{pointer}/items")
+            elif isinstance(items, list):
+                for index, child in enumerate(items):
+                    visit(child, f"{pointer}/items/{index}")
+            for keyword in ("allOf", "anyOf", "oneOf"):
+                branches = node.get(keyword, [])
+                for index, child in enumerate(branches):
+                    visit(child, f"{pointer}/{keyword}/{index}")
+            for keyword in ("not", "if", "then", "else"):
+                child = node.get(keyword)
+                if isinstance(child, dict):
+                    visit(child, f"{pointer}/{keyword}")
+            additional = node.get("additionalProperties")
+            if isinstance(additional, dict):
+                visit(additional, f"{pointer}/additionalProperties")
+
+        visit(schema)
+        visit({"anyOf": [{"type": "string", "const": "x"}, {"type": "null"}]}, "fixture/anyOf")
+        visit({"oneOf": [{"type": "integer", "enum": [1, 2]}, {"type": "boolean", "const": False}]}, "fixture/oneOf")
+
     def test_restart_registry(self):
         eid, n = r.Registry(self.root).attempt(self.spec, "rev", "j1")
         r.Registry(self.root).finish(eid, n, {"error": "interrupted"})

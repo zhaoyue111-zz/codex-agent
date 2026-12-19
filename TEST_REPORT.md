@@ -54,3 +54,9 @@ FlClash 本机只读检查：找到用户手动启动的 `/usr/share/FlClash/FlC
 兼容回归覆盖旧 dispatch journal 重放、从实际 job 路径补齐旧 Registry 并持久化、重复恢复不增加 attempt 且保留已有输出；迁移后根目录与 `.internal` 的 scheduler、worker、train、evaluate、Codex 日志可由默认视图、来源筛选、raw 和 follow 读取，物理文件别名只显示一次。现有 focused 回归还覆盖同名/slug/长名称实验路径隔离、改显示名后的 attempt 路径、新布局完整模拟结题、递归 strict schema、prompt 最终预算、不可恢复故障首次暂停、raw 长输出和 reader 清理。
 
 真实科研训练/评估、真实 Codex 调用、真实历史任务迁移以及真实代理生命周期均未执行；本轮迁移和任务恢复验证只使用临时模拟目录与模拟输出。
+
+## 2026-12-19 JSON Schema 请求错误修复
+
+新增回归先复现 `supplemental.selection_split` 因缺少显式 `type` 而不兼容 strict JSON Schema，以及 `invalid_json_schema` 被误送入回复纠错循环的问题。修复后 `python3 -m pytest -q`：**139 passed, 6 subtests passed in 40.93s**；`python3 -m py_compile lab.py protocol.py doctor.py test_lab.py test_research.py test_doctor.py` 和 `git diff --check` 通过。功能失败：无；环境依赖失败：无。
+
+schema 回归递归访问真实 schema 的 `properties` 值、`items`、可空对象及组合分支，并检查每个 `const`/`enum` 节点都声明兼容类型。错误处理集成回归使用模拟 Codex CLI 的服务错误事件，确认保存原始 `param`/`path` 到暂停详情，立即以 `agent_configuration_error` 暂停，不增加重试或回复修复计数，也不进入额度等待。doctor 的模拟 smoke 回归确认调用构造器传入生产 `schema.json`。真实 `codex-agent doctor --smoke` 未执行，真实 Codex 请求和服务端接受情况仍未验证。

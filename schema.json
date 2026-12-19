@@ -153,6 +153,7 @@
                 "minimum": 1
               },
               "selection_split": {
+                "type": "string",
                 "const": "validation"
               }
             }
