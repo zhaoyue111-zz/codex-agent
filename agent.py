@@ -775,7 +775,7 @@ def main():
     args = parser.parse_args()
     if args.action in ("mail-setup", "mail-retry", "mail-status"):
         action = {"mail-setup": "setup", "mail-retry": "flush --force",
-                  "mail-status": "status"}[args.action]
+                  "mail-status": "status --check-keyring"}[args.action]
         os.execv(
             sys.executable,
             [sys.executable, "-I", str(lab.HERE / "mail_notice.py"), *action.split()],

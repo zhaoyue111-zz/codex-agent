@@ -51,7 +51,7 @@ codex-agent doctor             # controller-independent checks and mail setup/qu
 codex-agent mail-status        # address source, keyring status and durable outbox statuses
 ```
 
-`codex-agent mail-retry` requests a real SMTP retry for pending notices. `codex-agent mail-setup` checks the existing local Secret Service entry first and prompts only if no saved SMTP credential exists. The `mail-to` file in the current private config directory takes precedence over the legacy source `private-config/mail-to`; a conflict is reported by status/doctor. An `smtp_accepted` notice means the SMTP server accepted the message, not that the recipient mailbox delivered it.
+`codex-agent mail-retry` requests a real SMTP retry for pending notices. `codex-agent mail-setup` checks the existing local Secret Service entry first and prompts only if no saved SMTP credential exists. The `mail-to` file in the current private config directory takes precedence over the legacy source `private-config/mail-to`; a conflict is reported by status/doctor. A detached singleton dispatcher continues due retries after the scheduler exits. It stops after eight attempts or 24 hours per notice, and after 32 attempts or 24 hours per dispatcher process. Missing address and credential states are persisted without a busy loop. An `smtp_accepted` notice means the SMTP server accepted the message, not that the recipient mailbox delivered it.
 
 ## Data layout
 
@@ -163,4 +163,4 @@ python3 -m py_compile agent.py lab.py paths.py research.py storage.py \
   migration.py doctor.py
 ```
 
-Tests use fake Codex, a local Mihomo controller stub, an SMTP mock, synthetic projects and local subprocesses. They do not make a real Codex request, run GPU training/evaluation, send email, or switch a live proxy. The current machine's FlClash controller remains disabled, so real node latency and target connectivity are explicitly unverified.
+Tests use fake Codex, a local Mihomo controller stub, an SMTP mock, synthetic projects and local subprocesses. They do not make a real Codex request, run GPU training/evaluation, send email, or switch a live proxy. On this machine the controller setting is saved on loopback at `127.0.0.1:59903`, but FlClash is stopped, so real node latency, target connectivity, and controller API availability remain unverified.

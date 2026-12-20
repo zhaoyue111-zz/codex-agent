@@ -18,8 +18,12 @@ class AgentTest(unittest.TestCase):
         self.project = self.home / "first project"
         self.other = self.home / "second"
         self.store = self.home / "runtime-state/projects"
+        private = self.home / "private-config"
+        private.mkdir(mode=0o700)
+        (private / "mail-to").write_text("simulated@example.invalid\n")
         self.env = dict(HOME=str(self.home), CODEX_LAB_HOME=str(self.home),
                         PATH=f"{self.home}/bin:/usr/bin:/bin",
+                        CODEX_AGENT_CONFIG_DIR=str(private),
                         CODEX_AGENT_MAIL_DISABLE_DISPATCH="1")
         tools = self.home / "bin"
         tools.mkdir()
@@ -67,7 +71,7 @@ Path(args[args.index('--output-last-message')+1]).write_text(json.dumps(answer))
         config = lab.read(lab.HERE / "config.json")
         config.update(codex=str(fake), gpus=[3])
         path = self.home / "private-config/config.yaml"
-        path.parent.mkdir(parents=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         lab.write(path, config)
         for project in (self.project, self.other):
             project.mkdir()

@@ -28,7 +28,17 @@ class DoctorTests(unittest.TestCase):
             config = base / "config.yaml"
             config.write_text(f"codex: {binary}\nmodel: local-model\nreasoning_effort: medium\n")
             before = sorted(path.name for path in base.iterdir())
-            with patch.object(paths, "config_file", return_value=config), patch.dict(os.environ, {"DOCTOR_CALL_LOG": str(log)}):
+            mail_status = {
+                "recipient_configured": True, "recipient_source": str(base / "mail-to"),
+                "checked_paths": [str(base / "mail-to")], "recipient_priority": "temporary config only",
+                "credential_status": "stubbed", "counts": {},
+            }
+            with patch.object(paths, "DATA_ROOT", base / "data"), \
+                    patch.object(paths, "CONFIG", base / "private"), \
+                    patch.object(paths, "SOURCE_PRIVATE_CONFIG", base / "legacy-private"), \
+                    patch.object(paths, "config_file", return_value=config), \
+                    patch.object(doctor.lab.mail_notice, "status_snapshot", return_value=mail_status), \
+                    patch.dict(os.environ, {"DOCTOR_CALL_LOG": str(log)}):
                 result = doctor.inspect(smoke=False)
             after = sorted(path.name for path in base.iterdir())
             self.assertTrue(result["ok"], result)
@@ -63,7 +73,17 @@ class DoctorTests(unittest.TestCase):
             binary.chmod(0o700)
             config = base / "config.yaml"
             config.write_text(f"project: {project}\ncodex: {binary}\nmodel: local-model\nreasoning_effort: medium\n")
-            with patch.object(paths, "config_file", return_value=config), patch.dict(os.environ, {"DOCTOR_ARGS_PATH": str(args_path)}):
+            mail_status = {
+                "recipient_configured": True, "recipient_source": str(base / "mail-to"),
+                "checked_paths": [str(base / "mail-to")], "recipient_priority": "temporary config only",
+                "credential_status": "stubbed", "counts": {},
+            }
+            with patch.object(paths, "DATA_ROOT", base / "data"), \
+                    patch.object(paths, "CONFIG", base / "private"), \
+                    patch.object(paths, "SOURCE_PRIVATE_CONFIG", base / "legacy-private"), \
+                    patch.object(paths, "config_file", return_value=config), \
+                    patch.object(doctor.lab.mail_notice, "status_snapshot", return_value=mail_status), \
+                    patch.dict(os.environ, {"DOCTOR_ARGS_PATH": str(args_path)}):
                 result = doctor.inspect(smoke=True)
             smoke = next(item for item in result["checks"] if item["name"] == "codex_smoke")
             self.assertTrue(smoke["ok"], smoke)

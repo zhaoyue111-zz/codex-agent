@@ -1,7 +1,9 @@
 import json
+import fcntl
 import io
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -129,6 +131,47 @@ class NotificationTest(unittest.TestCase):
         smtp.assert_not_called()
         self.assertIn('"notification_not_configured": 1', output.getvalue())
 
+    def test_detached_dispatcher_retries_after_task_exit_under_singleton_lock(self):
+        (self.config_dir / "mail-to").write_text("temporary@example.invalid\n")
+        with patch.dict(os.environ, {"CODEX_AGENT_MAIL_DISABLE_DISPATCH": ""}), \
+                patch("mail_notice.subprocess.Popen") as popen:
+            popen.return_value.pid = 4242
+            self.assertEqual(mail_notice.kick(), 4242)
+            command = popen.call_args.args[0]
+            self.assertEqual(command[-2], "dispatch")
+            self.assertEqual(len(popen.call_args.kwargs["pass_fds"]), 1)
+        with patch("mail_notice.keyring", return_value="mock-secret"), \
+                patch("mail_notice.smtplib.SMTP_SSL") as smtp_mock, \
+                patch("mail_notice.BASE_BACKOFF_SECONDS", 0.01), \
+                patch("mail_notice.MAX_BACKOFF_SECONDS", 0.02), \
+                patch("mail_notice.MAX_DISPATCH_SECONDS", 1):
+            connection = smtp_mock.return_value.__enter__.return_value
+            connection.send_message.side_effect = [OSError("temporary failure"), None]
+            notice_path = mail_notice.enqueue(
+                self.root, self.config,
+                {**self.state, "phase": "paused", "reason": "model_deadline"},
+            )
+            lock_path = mail_notice.directory() / "dispatcher.lock"
+            with lock_path.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with patch("mail_notice.subprocess.Popen") as duplicate_start:
+                    self.assertIsNone(mail_notice.kick())
+                    duplicate_start.assert_not_called()
+                self.assertTrue(mail_notice.dispatcher_running())
+                self.assertEqual(mail_notice.dispatch_worker(lock.fileno()), 0)
+        self.assertEqual(connection.send_message.call_count, 2)
+        final = json.loads(notice_path.read_text())
+        self.assertEqual(final["status"], "smtp_accepted")
+        self.assertEqual(final["attempts"], 2)
+
+    def test_notification_retry_has_an_independent_attempt_ceiling(self):
+        notice = {"attempts": mail_notice.MAX_SEND_ATTEMPTS - 1,
+                  "created_epoch": 1000}
+        mail_notice._reschedule(notice, "send_failed", "OSError", 1001)
+        self.assertEqual(notice["status"], "retry_exhausted")
+        self.assertIsNone(notice["next_attempt_at"])
+        self.assertEqual(notice["attempts"], mail_notice.MAX_SEND_ATTEMPTS)
+
     def test_scheduler_and_supervisor_terminal_events_deduplicate(self):
         self.state.update(phase="paused", reason="external_sigkill")
         with patch("mail_notice.kick"):
@@ -154,10 +197,15 @@ class NotificationTest(unittest.TestCase):
         project = self.root / "research-project"
         project.mkdir()
         (project / "paths.py").write_text("raise RuntimeError('project shadow import')\n")
+        isolated_source = self.root / "isolated-source"
+        isolated_source.mkdir()
+        shutil.copy2(Path(mail_notice.__file__).resolve(), isolated_source / "mail_notice.py")
+        shutil.copy2(Path(paths.__file__).resolve(), isolated_source / "paths.py")
+        (self.config_dir / "mail-to").write_text("temporary@example.invalid\n")
         env = dict(os.environ, CODEX_AGENT_CONFIG_DIR=str(self.config_dir),
                    CODEX_AGENT_DATA_DIR=str(self.state_dir))
         result = subprocess.run(
-            [sys.executable, "-I", str(Path(mail_notice.__file__).resolve()), "status"],
+            [sys.executable, "-I", str(isolated_source / "mail_notice.py"), "status"],
             cwd=project,
             env=env,
             capture_output=True,
@@ -167,7 +215,8 @@ class NotificationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         status = json.loads(result.stdout)
         self.assertTrue(status["recipient_configured"])
-        self.assertTrue(status["recipient_source"].endswith("private-config/mail-to"))
+        self.assertEqual(status["recipient_source"], str((self.config_dir / "mail-to").resolve()))
+        self.assertEqual(status["credential_status"], "not_checked")
 
     def test_managed_exit_only_stops_claimed_process(self):
         with patch.object(

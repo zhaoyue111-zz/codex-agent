@@ -31,6 +31,12 @@ import paths
 
 MAX_BACKOFF_SECONDS = 3600
 BASE_BACKOFF_SECONDS = 60
+MAX_SEND_ATTEMPTS = 8
+MAX_SEND_AGE_SECONDS = 24 * 60 * 60
+MAX_DISPATCH_ATTEMPTS = 32
+MAX_DISPATCH_SECONDS = 24 * 60 * 60
+MAX_DISPATCH_BATCH = 4
+MAX_DISPATCH_SLEEP_SECONDS = 60
 
 
 def directory():
@@ -200,6 +206,7 @@ def _event_id(root, state, event_type):
 def enqueue(root, config, state, winner=None, *, event_type="terminal"):
     mailbox = directory()
     mailbox.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(mailbox, 0o700)
     resolution = address_resolution()
     notice = summary(config, state, winner)
     notice.update(
@@ -215,6 +222,7 @@ def enqueue(root, config, state, winner=None, *, event_type="terminal"):
         status="queued" if resolution["address"] else "notification_not_configured",
         attempts=0,
         next_attempt_at=time.time() if resolution["address"] else None,
+        created_epoch=time.time(),
         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
     )
     path = mailbox / (notice["id"] + ".json")
@@ -238,22 +246,34 @@ def notify_terminal(root, config, state, winner=None, *, event_type="terminal"):
         return None
 
 
+def _created_epoch(notice):
+    value = notice.get("created_epoch")
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return datetime.fromisoformat(notice["created_at"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, AttributeError, TypeError, ValueError):
+        return time.time()
+
+
 def _reschedule(notice, status, error_type, now):
     notice["attempts"] = int(notice.get("attempts", 0)) + 1
-    delay = min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * (2 ** min(10, notice["attempts"] - 1)))
-    notice.update(
-        status=status,
-        last_error=error_type,
-        last_attempt_at=now,
-        next_attempt_at=now + delay,
-    )
+    age = max(0, now - _created_epoch(notice))
+    notice.update(last_error=error_type, last_attempt_at=now)
+    if notice["attempts"] >= MAX_SEND_ATTEMPTS or age >= MAX_SEND_AGE_SECONDS:
+        notice.update(status="retry_exhausted", exhaustion_reason="send_limit",
+                      exhausted_at=now, next_attempt_at=None)
+    else:
+        delay = min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * (2 ** min(10, notice["attempts"] - 1)))
+        notice.update(status=status, next_attempt_at=now + delay)
 
 
-def flush(password=None, *, force=False):
+def flush(password=None, *, force=False, max_attempts=None, deadline=None):
     mailbox = directory()
     mailbox.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(mailbox, 0o700)
     resolution = address_resolution()
-    accepted = failed = waiting = unconfigured = 0
+    accepted = failed = waiting = unconfigured = exhausted = attempted = 0
     with (mailbox / "lock").open("a") as lock:
         os.chmod(mailbox / "lock", 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -263,6 +283,18 @@ def flush(password=None, *, force=False):
             except (OSError, ValueError):
                 continue
             if (path.with_suffix(".sent")).exists() or notice.get("status") == "smtp_accepted":
+                continue
+            if int(notice.get("attempts", 0)) >= MAX_SEND_ATTEMPTS:
+                notice.update(status="retry_exhausted", exhaustion_reason="attempt_limit",
+                              exhausted_at=time.time(), next_attempt_at=None)
+                _write_json(path, notice)
+                exhausted += 1
+                continue
+            if time.time() - _created_epoch(notice) >= MAX_SEND_AGE_SECONDS:
+                notice.update(status="retry_exhausted", exhaustion_reason="age_limit",
+                              exhausted_at=time.time(), next_attempt_at=None)
+                _write_json(path, notice)
+                exhausted += 1
                 continue
             if not resolution["address"]:
                 notice.update(
@@ -280,10 +312,16 @@ def flush(password=None, *, force=False):
                     and notice["next_attempt_at"] > now):
                 waiting += 1
                 continue
+            if (max_attempts is not None and attempted >= max_attempts) or (
+                deadline is not None and time.monotonic() >= deadline
+            ):
+                waiting += 1
+                continue
             notice["to"] = resolution["address"]
             notice["recipient_source"] = resolution["source"]
             notice["checked_paths"] = resolution["checked_paths"]
             notice["recipient_conflict"] = resolution["conflict"]
+            attempted += 1
             try:
                 credential = password if password is not None else keyring()
             except Exception as exc:
@@ -293,6 +331,7 @@ def flush(password=None, *, force=False):
                 credential_error = "keyring_secret_unavailable" if not credential else None
             if not credential:
                 _reschedule(notice, "retry_wait", credential_error, now)
+                exhausted += notice.get("status") == "retry_exhausted"
                 _write_json(path, notice)
                 failed += 1
                 continue
@@ -309,9 +348,11 @@ def flush(password=None, *, force=False):
                     smtp.send_message(message)
             except Exception as exc:
                 _reschedule(notice, "send_failed", type(exc).__name__, now)
+                exhausted += notice.get("status") == "retry_exhausted"
                 _write_json(path, notice)
                 failed += 1
             else:
+                notice["attempts"] = int(notice.get("attempts", 0)) + 1
                 notice.update(
                     status="smtp_accepted",
                     smtp_accepted_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -321,31 +362,122 @@ def flush(password=None, *, force=False):
                 _write_json(path, notice)
                 accepted += 1
     return {"smtp_accepted": accepted, "send_failed": failed,
-            "retry_wait": waiting, "notification_not_configured": unconfigured}
+            "retry_wait": waiting, "notification_not_configured": unconfigured,
+            "retry_exhausted": exhausted, "attempted": attempted}
+
+
+def _dispatcher_lock_path():
+    return directory() / "dispatcher.lock"
+
+
+def dispatcher_running():
+    path = _dispatcher_lock_path()
+    if not path.exists():
+        return False
+    try:
+        with path.open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    except OSError:
+        return False
+    return False
+
+
+def _pending_retry_deadline():
+    eligible = []
+    for path in directory().glob("*.json"):
+        try:
+            notice = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if notice.get("status") not in ("queued", "retry_wait", "send_failed"):
+            continue
+        value = notice.get("next_attempt_at")
+        eligible.append(value if isinstance(value, (int, float)) else time.time())
+    return min(eligible) if eligible else None
+
+
+def dispatch_worker(lock_fd, *, force=False):
+    """Drain durable notices until empty, unavailable, or a hard work bound."""
+    os.fstat(lock_fd)  # The inherited descriptor owns the singleton flock.
+    started = time.monotonic()
+    total_attempts = 0
+    force_next = bool(force)
+    while time.monotonic() - started < MAX_DISPATCH_SECONDS and total_attempts < MAX_DISPATCH_ATTEMPTS:
+        remaining = MAX_DISPATCH_ATTEMPTS - total_attempts
+        result = flush(
+            force=force_next,
+            max_attempts=min(MAX_DISPATCH_BATCH, remaining),
+            deadline=started + MAX_DISPATCH_SECONDS,
+        )
+        force_next = False
+        total_attempts += result["attempted"]
+        due = _pending_retry_deadline()
+        if due is None:
+            return 0
+        remaining_time = MAX_DISPATCH_SECONDS - (time.monotonic() - started)
+        if remaining_time <= 0 or total_attempts >= MAX_DISPATCH_ATTEMPTS:
+            break
+        wait_seconds = min(MAX_DISPATCH_SLEEP_SECONDS, max(0, due - time.time()), remaining_time)
+        if wait_seconds:
+            time.sleep(wait_seconds)
+    if _pending_retry_deadline() is None:
+        return 0
+    _dispatch_log("dispatch_bound_reached", attempts=total_attempts)
+    return 0
+
+
+def _dispatch_log(event, **details):
+    mailbox = directory()
+    mailbox.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(mailbox, 0o700)
+    try:
+        with (mailbox / "dispatcher.log").open("a", encoding="utf-8") as stream:
+            print(datetime.now(timezone.utc).isoformat(), event,
+                  json.dumps(details, sort_keys=True), file=stream)
+    except OSError:
+        pass
 
 
 def kick(*, force=False):
-    """Start one detached outbox drain; SMTP never runs on the scheduler stack."""
+    """Start one detached bounded outbox worker; SMTP never runs on the scheduler stack."""
     if os.environ.get("CODEX_AGENT_MAIL_DISABLE_DISPATCH") == "1":
         return None
     mailbox = directory()
     try:
         mailbox.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(mailbox, 0o700)
+        lock = _dispatcher_lock_path().open("a")
+        os.chmod(_dispatcher_lock_path(), 0o600)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            return None
         output = (mailbox / "dispatcher.log").open("a", encoding="utf-8")
-        command = [sys.executable, "-I", str(Path(__file__).resolve()), "flush"]
+        os.chmod(mailbox / "dispatcher.log", 0o600)
+        command = [sys.executable, "-I", str(Path(__file__).resolve()),
+                   "dispatch", str(lock.fileno())]
         if force:
             command.append("--force")
-        process = subprocess.Popen(
-            command,
-            cwd=str(SOURCE_DIR),
-            stdin=subprocess.DEVNULL,
-            stdout=output,
-            stderr=output,
-            start_new_session=True,
-            close_fds=True,
-        )
-        output.close()
-        return process.pid
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=str(SOURCE_DIR),
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=output,
+                start_new_session=True,
+                close_fds=True,
+                pass_fds=(lock.fileno(),),
+            )
+            return process.pid
+        finally:
+            output.close()
+            lock.close()
     except Exception as exc:
         try:
             with (mailbox / "dispatcher.log").open("a", encoding="utf-8") as stream:
@@ -396,6 +528,7 @@ def status_snapshot(*, check_keyring=False):
         "recipient_conflict": resolution["conflict"],
         "recipient_priority": "current config directory, then legacy source private-config",
         "credential_status": credential,
+        "dispatcher_running": dispatcher_running(),
         "outbox_directory": str(mailbox),
         "counts": counts,
         "pending": pending,
@@ -408,13 +541,16 @@ def summary_for_status():
 
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
-    if not arguments or arguments[0] not in ("setup", "flush", "status"):
-        raise SystemExit("usage: mail_notice.py setup|flush [--force]|status")
+    if not arguments or arguments[0] not in ("setup", "flush", "status", "dispatch"):
+        raise SystemExit("usage: mail_notice.py setup|flush [--force]|status [--check-keyring]|dispatch LOCK_FD [--force]")
     action = arguments[0]
     force = "--force" in arguments[1:]
     try:
+        if action == "dispatch":
+            return dispatch_worker(int(arguments[1]), force=force)
         if action == "status":
-            print(json.dumps(status_snapshot(check_keyring=True), ensure_ascii=False, indent=2))
+            print(json.dumps(status_snapshot(check_keyring="--check-keyring" in arguments[1:]),
+                             ensure_ascii=False, indent=2))
             return 0
         if action == "flush" and not address():
             result = flush(None, force=force)

@@ -19,6 +19,15 @@ class SupervisorTests(unittest.TestCase):
         self.root.mkdir()
         self.project = Path(self.tmp.name) / "project"
         self.project.mkdir()
+        config_dir = Path(self.tmp.name) / "private-config"
+        legacy_private = Path(self.tmp.name) / "legacy-private"
+        config_dir.mkdir(mode=0o700)
+        legacy_private.mkdir(mode=0o700)
+        (config_dir / "mail-to").write_text("simulated@example.invalid\n")
+        for key, value in (("CONFIG", config_dir), ("SOURCE_PRIVATE_CONFIG", legacy_private)):
+            item = patch.object(paths, key, value)
+            item.start()
+            self.addCleanup(item.stop)
         state_patch = patch.object(paths, "STATE", self.root / "data")
         state_patch.start()
         self.addCleanup(state_patch.stop)

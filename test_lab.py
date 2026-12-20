@@ -25,7 +25,17 @@ class LabTest(unittest.TestCase):
         state_patch = patch.object(paths, "STATE", self.base / "runtime-state")
         state_patch.start()
         self.addCleanup(state_patch.stop)
-        env_patch = patch.dict(os.environ, CODEX_LAB_HOME=str(self.base))
+        self.config_dir = self.base / "private-config"
+        self.config_dir.mkdir(mode=0o700)
+        (self.config_dir / "mail-to").write_text("simulated@example.invalid\n")
+        legacy_private = self.base / "legacy-private"
+        legacy_private.mkdir(mode=0o700)
+        for key, value in (("CONFIG", self.config_dir), ("SOURCE_PRIVATE_CONFIG", legacy_private)):
+            item = patch.object(paths, key, value)
+            item.start()
+            self.addCleanup(item.stop)
+        env_patch = patch.dict(os.environ, CODEX_LAB_HOME=str(self.base),
+                               CODEX_AGENT_CONFIG_DIR=str(self.config_dir))
         env_patch.start()
         self.addCleanup(env_patch.stop)
         paths.STATE.mkdir()
@@ -52,7 +62,7 @@ class LabTest(unittest.TestCase):
         ]
         env = dict(
             os.environ, HOME=str(self.base), CODEX_LAB_HOME=str(self.base), ALL_PROXY="invalid", https_proxy="invalid",
-            CODEX_AGENT_MAIL_DISABLE_DISPATCH="1",
+            CODEX_AGENT_MAIL_DISABLE_DISPATCH="1", CODEX_AGENT_CONFIG_DIR=str(self.config_dir),
         )
         if background:
             return subprocess.Popen(command, env=env)
