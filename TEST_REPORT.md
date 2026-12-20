@@ -1,5 +1,9 @@
 # Test report
 
+## 2026-12-20 Mihomo controller direct opener
+
+`MihomoController` now uses its own `build_opener(ProxyHandler({}))` for every controller request. This leaves global urllib configuration and the process proxy environment untouched, while preserving loopback validation, bearer authentication, request timeout, and sanitized errors. A real ephemeral loopback HTTP server regression sets invalid uppercase/lowercase `HTTP_PROXY` and `ALL_PROXY`, clears `NO_PROXY` and `no_proxy`, and verifies `/proxies` GET plus node-selection PUT succeed directly. It also checks the global opener is unchanged and the test's proxy environment is restored. Focused `test_mihomo_control.py`: **12 passed**. Full regression: **168 passed, 6 subtests passed in 43.91s**. No live FlClash controller, real proxy switch, model call, SMTP send, or research training was used.
+
 ## 2026-12-20 `48d95d9` Mihomo delivery and unattended mail retry
 
 从提交 `48d95d9` 独立本地 clone 到 `/tmp/codex-agent-clean-48d95d9`，确认 checkout 工作树干净，`git ls-files` 包含 `mihomo_control.py`、`test_mihomo_control.py` 和 `test_model_recovery.py`。在新建 Python 3.14 虚拟环境中按 `requirements-test.txt` 安装 PyYAML 6.0.3、pytest 9.0.3 及其声明的传递依赖。完整回归：**167 passed, 6 subtests passed in 43.56s**。第一次受限环境运行中 14 个既有代理生命周期测试因系统禁止创建 loopback socket 失败；在允许本机测试 socket 的执行环境从同一干净 checkout 重跑后全数通过。测试 socket 都由本地 stub 使用。

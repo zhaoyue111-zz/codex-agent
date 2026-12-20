@@ -1,11 +1,13 @@
 import json
 import os
-from io import BytesIO
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
+from urllib import request as urllib_request
 
 import mihomo_control
 import paths
@@ -80,10 +82,10 @@ class HttpStub:
         self.delay_paths = []
         self.auth = []
         self.url = "http://127.0.0.1:58321"
-        self.patcher = patch("mihomo_control.urlopen", self.urlopen)
+        self.patcher = patch("mihomo_control.build_opener", return_value=self)
         self.patcher.start()
 
-    def urlopen(self, request, timeout=None):
+    def open(self, request, timeout=None):
         self.auth.append(request.get_header("Authorization"))
         parsed = urlsplit(request.full_url)
         if parsed.path.endswith("/delay"):
@@ -106,6 +108,60 @@ class HttpStub:
 
     def close(self):
         self.patcher.stop()
+
+
+class RealControllerHttpStub:
+    """A real loopback HTTP server used to exercise urllib proxy handling."""
+
+    def __init__(self):
+        self.proxies_data = sample_proxies()
+        self.requests = []
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def respond(self, payload=None, status=200):
+                body = b"" if payload is None else json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def do_GET(self):
+                owner.requests.append(("GET", self.path, self.headers.get("Authorization")))
+                if self.path == "/proxies":
+                    self.respond({"proxies": owner.proxies_data})
+                elif self.path == "/rules":
+                    self.respond({"rules": []})
+                elif self.path == "/connections":
+                    self.respond({"connections": []})
+                else:
+                    self.respond({"message": "not found"}, status=404)
+
+            def do_PUT(self):
+                owner.requests.append(("PUT", self.path, self.headers.get("Authorization")))
+                group = unquote(self.path.removeprefix("/proxies/"))
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length))
+                if group not in owner.proxies_data:
+                    self.respond({"message": "not found"}, status=404)
+                    return
+                owner.proxies_data[group]["now"] = payload["name"]
+                self.respond()
+
+            def log_message(self, *_args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
 
 
 class MihomoControlTests(unittest.TestCase):
@@ -201,6 +257,40 @@ class MihomoControlTests(unittest.TestCase):
         self.assertIn("%E6%97%A5%E6%9C%ACJP-HY2", stub.delay_paths[0])
         self.assertEqual(stub.proxies_data["ChatGPT"]["now"], "新加坡SG-A")
         self.assertTrue(all(value == "Bearer stub-secret" for value in stub.auth))
+
+    def test_real_loopback_controller_bypasses_invalid_proxy_environment(self):
+        stub = RealControllerHttpStub()
+        self.addCleanup(stub.close)
+        endpoint = mihomo_control.ControllerConfig(
+            stub.url, "stub-secret", "test", Path("/tmp/unused")
+        )
+        proxy_environment = {
+            "HTTP_PROXY": "http://127.0.0.1:1",
+            "http_proxy": "http://127.0.0.1:2",
+            "ALL_PROXY": "http://127.0.0.1:3",
+            "all_proxy": "http://127.0.0.1:4",
+            "NO_PROXY": "",
+            "no_proxy": "",
+        }
+        global_opener = urllib_request._opener
+        previous_environment = {key: os.environ.get(key) for key in proxy_environment}
+        with patch.dict(os.environ, proxy_environment):
+            controller = mihomo_control.MihomoController(endpoint, timeout=1)
+            self.assertFalse(any(
+                isinstance(handler, mihomo_control.ProxyHandler)
+                for handler in controller.opener.handlers
+            ))
+            proxies = controller.proxies()
+            controller.select("ChatGPT", "新加坡SG-A")
+            self.assertIs(urllib_request._opener, global_opener)
+        self.assertEqual(
+            {key: os.environ.get(key) for key in proxy_environment}, previous_environment
+        )
+        self.assertEqual(proxies["ChatGPT"]["now"], "节点选择")
+        self.assertEqual(stub.proxies_data["ChatGPT"]["now"], "新加坡SG-A")
+        self.assertEqual([item[0] for item in stub.requests], ["GET", "PUT"])
+        self.assertEqual([item[1] for item in stub.requests], ["/proxies", "/proxies/ChatGPT"])
+        self.assertTrue(all(item[2] == "Bearer stub-secret" for item in stub.requests))
 
     def test_controller_delay_timeout_is_excluded(self):
         stub = HttpStub(delay_sleep=0.25)
@@ -310,7 +400,11 @@ class MihomoControlTests(unittest.TestCase):
                          "controller": {"url": "http://127.0.0.1:1", "secret_file": "proxy-secret",
                                         "selection_probe_timeout_seconds": 1}}
                 manager = ProxyManager(proxy)
-                with patch("mihomo_control.urlopen", side_effect=TimeoutError("stub unavailable")):
+                class UnavailableOpener:
+                    def open(self, *_args, **_kwargs):
+                        raise TimeoutError("stub unavailable")
+
+                with patch("mihomo_control.build_opener", return_value=UnavailableOpener()):
                     self.assertFalse(manager.select_best_node("controller_unavailable"))
                 events = [json.loads(line) for line in manager.events.read_text().splitlines()]
                 self.assertEqual(events[-1]["action"], "node_selection")

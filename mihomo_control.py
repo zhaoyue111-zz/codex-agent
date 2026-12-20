@@ -18,7 +18,7 @@ import tempfile
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 import paths
 
@@ -197,6 +197,9 @@ class MihomoController:
     def __init__(self, config: ControllerConfig, timeout=4.0):
         self.config = config
         self.timeout = float(timeout)
+        # Controller traffic must stay on loopback even when Codex or the shell
+        # has a global proxy configured. Keep this opener local to this client.
+        self.opener = build_opener(ProxyHandler({}))
 
     def request(self, method: str, path: str, payload=None, timeout=None):
         data = None if payload is None else json.dumps(payload).encode()
@@ -205,7 +208,7 @@ class MihomoController:
             headers["Content-Type"] = "application/json"
         request = Request(self.config.url + path, data=data, headers=headers, method=method)
         try:
-            with urlopen(request, timeout=self.timeout if timeout is None else timeout) as response:
+            with self.opener.open(request, timeout=self.timeout if timeout is None else timeout) as response:
                 body = response.read()
         except HTTPError as exc:
             raise ControllerError(f"controller HTTP {exc.code} for {method} {path.split('?')[0]}") from exc
