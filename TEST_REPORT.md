@@ -1,5 +1,17 @@
 # Test report
 
+## 2026-12-20 `48d95d9` Mihomo delivery and unattended mail retry
+
+从提交 `48d95d9` 独立本地 clone 到 `/tmp/codex-agent-clean-48d95d9`，确认 checkout 工作树干净，`git ls-files` 包含 `mihomo_control.py`、`test_mihomo_control.py` 和 `test_model_recovery.py`。在新建 Python 3.14 虚拟环境中按 `requirements-test.txt` 安装 PyYAML 6.0.3、pytest 9.0.3 及其声明的传递依赖。完整回归：**167 passed, 6 subtests passed in 43.56s**。第一次受限环境运行中 14 个既有代理生命周期测试因系统禁止创建 loopback socket 失败；在允许本机测试 socket 的执行环境从同一干净 checkout 重跑后全数通过。测试 socket 都由本地 stub 使用。
+
+新增 Mihomo controller stub 覆盖日/新加坡别名、组和 DIRECT/REJECT/套餐过滤、嵌套 selector、OpenAI/ChatGPT 规则与活跃连接链、主动延迟请求及编码、无效/超时延迟排除、按延迟尝试、目标 HTTPS/TLS 检查失败后切到次优节点、全部候选失效、controller 不可用和活跃 Agent lease 时推迟切换。网络恢复测试覆盖 stderr/结构化 WebSocket/TLS 故障、原 session resume、安静长任务完成、调用 deadline、用户 STOP、quota、auth、schema、外部 SIGKILL 和有 OOM 证据的终止。
+
+邮件回归覆盖旧 `private-config/mail-to` 回退和当前配置优先级、`python -I` 独立入口、临时配置隔离的子进程状态检查、doctor 临时 mail 状态、terminal 事件去重、SMTP 失败后的持久退避补发、单例锁和独立重试上限。通知发送均用 SMTP mock；没有真实发信。调度启动/恢复和最终通知、暂停时由脱离任务进程的单例派发器继续有限重试；地址缺失进入 `notification_not_configured`，密钥环不可用进入有退避的 `retry_wait`，SMTP 失败为 `send_failed`，服务器接受后记录 `smtp_accepted`。
+
+2026-12-20 最近一次 `model_killed` 的历史日志显示调用在运行 3600 秒后以 `-9` 结束，此前有 TLS EOF 与 WebSocket 连接错误；当时没有足够分类证据，所以不能直接归因为网络。未收到邮件的可核原因是当时当前配置目录的 `mail-to` 不存在，收件地址只在旧 `private-config/mail-to`；旧解析路径只查当前配置目录，因此既未建立对应持久队列事件，也没有 SMTP 尝试。此次保留并测试了旧路径回退，状态记录会列出实际检查路径。
+
+README 的控制接口状态已统一为：本机配置中保存 loopback controller `127.0.0.1:59903`，但 FlClash 当时停止，故未验证 API 可用性、节点延迟、目标连通或实际切换。此次 controller、网络恢复及 mail 行为验收全为 stub/mock；没有真实 Codex 请求、真实训练/评估、真实 SMTP 或对用户当前代理进行切换。
+
 2026-12-18 最终复核：所有训练/评估均为模拟 Python fixture，无真实 CUE-SFDA、GPU 模型或数据运行。`python -m pytest -q`：68 passed。
 
 静态检查：`ruff check` 覆盖 Agent 调度、研究分析、代理、存储、领域适配器及测试文件，全部通过；`python -m py_compile agent.py lab.py research.py proxy_manager.py flclash_control.py offline.py storage.py analysis_engine.py analyzers/*.py` 通过；`git diff --check` 通过。`config.yaml`、私有旧版配置经默认值兼容处理、`config.research.example.json` 均通过解析和 `lab.validate_config()`。
