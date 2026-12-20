@@ -1,12 +1,18 @@
+import json
+import io
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
-from unittest.mock import patch, Mock
+from unittest.mock import patch
 
 import flclash_control as desktop
 import mail_notice
 import lab
+import paths
+import supervisor
 
 
 class NotificationTest(unittest.TestCase):
@@ -14,17 +20,21 @@ class NotificationTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        import paths
-        for key, value in (("STATE", self.root/"runtime-state"), ("CONFIG",self.root/"private-config")):
+        self.config_dir = self.root / "current-private"
+        self.legacy_dir = self.root / "legacy-private"
+        self.state_dir = self.root / "runtime-state"
+        self.config_dir.mkdir(mode=0o700)
+        self.legacy_dir.mkdir(mode=0o700)
+        for key, value in (("STATE", self.state_dir), ("CONFIG", self.config_dir),
+                           ("SOURCE_PRIVATE_CONFIG", self.legacy_dir)):
             item = patch.object(paths, key, value)
             item.start()
             self.addCleanup(item.stop)
-        env = patch.dict(os.environ, HOME=str(self.root))
+        env = patch.dict(os.environ, HOME=str(self.root), CODEX_AGENT_MAIL_DISABLE_DISPATCH="1")
         env.start()
         self.addCleanup(env.stop)
-        address = self.root / "private-config/mail-to"
-        address.parent.mkdir(parents=True)
-        address.write_text("lab@example.invalid")
+        # The installed legacy recipient remains the only source by default.
+        (self.legacy_dir / "mail-to").write_text("lab@example.invalid")
         self.config = {
             "project": "/projects/study",
             "metric": "Dice",
@@ -36,56 +46,130 @@ class NotificationTest(unittest.TestCase):
             "reason": "target",
             "round": 2,
             "searches": 4,
+            "folders": ["/run/call-1"],
             "history": [[{"validation": {"Dice": 0.94}}]],
         }
 
     @patch("mail_notice.smtplib.SMTP_SSL")
-    @patch("lab.subprocess.run")
-    def test_terminal_and_retry(self, run, smtp):
-        run.return_value = Mock(stdout="queued", stderr="")
-        with lab.on_exit(self.root, self.config, self.state):
-            pass
+    def test_terminal_event_persists_and_smtp_retry_deduplicates(self, smtp):
+        with patch("mail_notice.kick") as kick:
+            with lab.on_exit(self.root, self.config, self.state):
+                pass
+            with lab.on_exit(self.root, self.config, self.state):
+                pass
+        self.assertEqual(kick.call_count, 2)
+        notices = list(mail_notice.directory().glob("*.json"))
+        self.assertEqual(len(notices), 1)
         connection = smtp.return_value.__enter__.return_value
-        connection.send_message.side_effect = OSError
-        with self.assertRaises(OSError):
-            mail_notice.flush("mock")
+        connection.send_message.side_effect = OSError("temporary SMTP failure")
+        result = mail_notice.flush("mock", force=True)
+        self.assertEqual(result["send_failed"], 1)
+        item = json.loads(notices[0].read_text())
+        self.assertEqual(item["status"], "send_failed")
         connection.send_message.side_effect = None
-        mail_notice.flush("mock")
-        mail_notice.flush("mock")
+        result = mail_notice.flush("mock", force=True)
+        self.assertEqual(result["smtp_accepted"], 1)
+        mail_notice.flush("mock", force=True)
         self.assertEqual(connection.send_message.call_count, 2)
         message = connection.send_message.call_args.args[0]
         self.assertIn("成功", str(message["Subject"]))
         self.assertIn("0.9400", message.get_content())
         self.assertNotIn(str(self.root), message.get_content())
+        self.assertEqual(json.loads(notices[0].read_text())["status"], "smtp_accepted")
 
-    @patch("lab.subprocess.run")
-    def test_failure_and_wait(self, run):
+    def test_wait_is_not_notified_and_final_pause_is_persisted(self):
         self.state.update(phase="waiting", reason="quota")
-        with lab.on_exit(self.root, self.config, self.state):
-            pass
-        run.assert_not_called()
-        self.state.update(phase="paused", reason="low_disk")
-        with lab.on_exit(self.root, self.config, self.state):
-            pass
-        run.assert_called_once()
-        notice = lab.read(next(mail_notice.directory().glob("*.json")))
+        with patch("mail_notice.kick") as kick:
+            with lab.on_exit(self.root, self.config, self.state):
+                pass
+            kick.assert_not_called()
+            self.assertFalse(mail_notice.directory().exists())
+            self.state.update(phase="paused", reason="low_disk", folders=["/run/call-2"])
+            with lab.on_exit(self.root, self.config, self.state):
+                pass
+        kick.assert_called_once()
+        notice = json.loads(next(mail_notice.directory().glob("*.json")).read_text())
         self.assertIn("磁盘空间不足", notice["body"])
         self.assertIn("失败", notice["subject"])
+        self.assertEqual(notice["status"], "queued")
 
-    def test_quota_timeout_summary(self):
-        self.state.update(phase="done", reason="quota_timeout")
-        notice = mail_notice.summary(self.config, self.state, None)
-        self.assertIn("失败", notice["subject"])
-        self.assertIn("30 分钟内仍不可用", notice["body"])
+    def test_legacy_mail_to_fallback_and_current_config_priority(self):
+        resolution = mail_notice.address_resolution()
+        self.assertEqual(resolution["address"], "lab@example.invalid")
+        self.assertEqual(resolution["source"], str((self.legacy_dir / "mail-to").resolve()))
+        (self.config_dir / "mail-to").write_text("new@example.invalid")
+        resolution = mail_notice.address_resolution()
+        self.assertEqual(resolution["address"], "new@example.invalid")
+        self.assertTrue(resolution["conflict"])
+        self.assertEqual(resolution["source"], str((self.config_dir / "mail-to").resolve()))
 
-    @patch("flclash_control.desktop", return_value=(":1.9", 12345))
-    @patch("flclash_control.managed", return_value=False)
-    @patch("flclash_control.click")
-    def test_manual_protected(self, click, managed, app):
-        self.assertEqual(desktop.main("stop"), 4)
-        click.assert_not_called()
+    def test_missing_recipient_is_persisted_with_checked_paths(self):
+        (self.legacy_dir / "mail-to").unlink()
+        self.state.update(phase="paused", reason="model_deadline")
+        with patch("mail_notice.kick"):
+            lab.notify(self.root, self.config, self.state)
+        notice = json.loads(next(mail_notice.directory().glob("*.json")).read_text())
+        self.assertEqual(notice["status"], "notification_not_configured")
+        self.assertEqual(notice["to"], None)
+        self.assertEqual(set(notice["checked_paths"]), {
+            str((self.config_dir / "mail-to").resolve()),
+            str((self.legacy_dir / "mail-to").resolve()),
+        })
+        self.assertEqual(mail_notice.status_snapshot()["counts"]["notification_not_configured"], 1)
 
-    def test_managed_exit(self):
+    def test_retry_without_recipient_records_status_without_keyring_or_smtp(self):
+        (self.legacy_dir / "mail-to").unlink()
+        mail_notice.enqueue(self.root, self.config,
+                            {**self.state, "phase": "paused", "reason": "model_deadline"})
+        with patch("mail_notice.keyring") as keyring, patch("mail_notice.smtplib.SMTP_SSL") as smtp:
+            output = io.StringIO()
+            with patch("sys.stdout", output):
+                self.assertEqual(mail_notice.main(["flush", "--force"]), 0)
+        keyring.assert_not_called()
+        smtp.assert_not_called()
+        self.assertIn('"notification_not_configured": 1', output.getvalue())
+
+    def test_scheduler_and_supervisor_terminal_events_deduplicate(self):
+        self.state.update(phase="paused", reason="external_sigkill")
+        with patch("mail_notice.kick"):
+            lab.notify(self.root, self.config, self.state)
+            supervisor._pause(self.root, dict(self.state), "external_sigkill", "SIGKILL without OOM evidence")
+        notices = list(mail_notice.directory().glob("*.json"))
+        self.assertEqual(len(notices), 1)
+        notice = json.loads(notices[0].read_text())
+        self.assertEqual(notice["reason"], "external_sigkill")
+
+    def test_keyring_unavailable_becomes_retry_wait_not_scheduler_error(self):
+        with patch("mail_notice.keyring", return_value=None):
+            with patch("mail_notice.kick"):
+                mail_notice.notify_terminal(self.root, self.config,
+                                            {**self.state, "phase": "paused", "reason": "model_deadline"})
+            result = mail_notice.flush(force=True)
+        self.assertEqual(result["send_failed"], 1)
+        notice = json.loads(next(mail_notice.directory().glob("*.json")).read_text())
+        self.assertEqual(notice["status"], "retry_wait")
+        self.assertEqual(notice["last_error"], "keyring_secret_unavailable")
+
+    def test_python_isolated_status_entrypoint_uses_source_module_not_project_cwd(self):
+        project = self.root / "research-project"
+        project.mkdir()
+        (project / "paths.py").write_text("raise RuntimeError('project shadow import')\n")
+        env = dict(os.environ, CODEX_AGENT_CONFIG_DIR=str(self.config_dir),
+                   CODEX_AGENT_DATA_DIR=str(self.state_dir))
+        result = subprocess.run(
+            [sys.executable, "-I", str(Path(mail_notice.__file__).resolve()), "status"],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status = json.loads(result.stdout)
+        self.assertTrue(status["recipient_configured"])
+        self.assertTrue(status["recipient_source"].endswith("private-config/mail-to"))
+
+    def test_managed_exit_only_stops_claimed_process(self):
         with patch.object(
             desktop, "desktop", return_value=(":1.2", 123456789)
         ), patch.object(desktop, "managed", return_value=True), patch.object(
@@ -96,20 +180,16 @@ class NotificationTest(unittest.TestCase):
             desktop, "port_open", return_value=False
         ), patch.object(
             desktop, "menu", return_value=(None, {"退出": 17})
-        ), patch.object(
-            desktop, "click"
-        ) as click:
+        ), patch.object(desktop, "click") as click:
             self.assertEqual(desktop.main("stop"), 0)
             click.assert_called_once()
 
-    def test_desktop_start(self):
+    def test_desktop_start_uses_existing_dbus_application(self):
         with patch.object(
             desktop, "desktop", side_effect=[None, (":1.3", 123)]
         ), patch.object(desktop, "managed", return_value=True), patch.object(
             desktop, "owns_listener", return_value=True
-        ), patch.object(
-            desktop.subprocess, "run"
-        ) as run:
+        ), patch.object(desktop.subprocess, "run") as run:
             self.assertEqual(desktop.main("start"), 0)
             self.assertIn(str(desktop.APP), run.call_args.args[0])
 
@@ -128,3 +208,20 @@ class NotificationTest(unittest.TestCase):
         ), patch.object(desktop.subprocess, "run") as run:
             self.assertEqual(desktop.main("start-dedicated"), 0)
             self.assertEqual(run.call_count, 1)
+
+    @patch("flclash_control.desktop", return_value=(":1.9", 12345))
+    @patch("flclash_control.managed", return_value=False)
+    @patch("flclash_control.click")
+    def test_manual_proxy_protected(self, click, _managed, _app):
+        self.assertEqual(desktop.main("stop"), 4)
+        click.assert_not_called()
+
+    def test_quota_timeout_summary(self):
+        self.state.update(phase="done", reason="quota_timeout")
+        notice = mail_notice.summary(self.config, self.state, None)
+        self.assertIn("失败", notice["subject"])
+        self.assertIn("30 分钟内仍不可用", notice["body"])
+
+
+if __name__ == "__main__":
+    unittest.main()

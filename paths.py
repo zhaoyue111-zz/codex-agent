@@ -71,6 +71,17 @@ def config_file() -> Path:
     return next((path for path in candidates if path.is_file()), candidates[-1])
 
 
+def mail_to_candidates() -> tuple[Path, ...]:
+    """Current private config wins; the source-tree legacy file remains readable."""
+    candidates = (CONFIG / "mail-to", SOURCE_PRIVATE_CONFIG / "mail-to")
+    result = []
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved not in result:
+            result.append(resolved)
+    return tuple(result)
+
+
 def project_identity(source: Path) -> tuple[str, Path]:
     canonical = Path(source).expanduser().resolve(strict=True)
     if not canonical.is_dir():

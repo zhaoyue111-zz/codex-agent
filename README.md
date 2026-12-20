@@ -35,6 +35,24 @@ codex-agent stop --project "$PWD"
 
 `doctor` checks paths, config parsing, Codex version and the actual supported `exec`/`exec resume` flags. It does not call a model, start training, or change a proxy. `codex-agent doctor --smoke` is a separate, explicit real Codex call and was not run for this change.
 
+## FlClash node selection and recovery
+
+The Agent keeps using the configured local mixed proxy at `proxy.url`. Node control uses FlClash's Mihomo external controller only after reading the actual `external-controller` and `secret` fields from FlClash's generated `config.yaml`. It never assumes the mixed proxy port is the controller port. Only numeric loopback HTTP controller addresses are accepted. On first use, the controller secret is copied into `${XDG_CONFIG_HOME:-~/.config}/codex-agent/proxy-controller.secret` with mode `0600`; controller authentication is never logged. An explicit controller can instead be configured with `proxy.controller.url` plus the relative `proxy.controller.secret_file` file in the private config directory.
+
+On the inspected machine FlClash is version `0.8.93` (build `2026052901`). I enabled its saved Mihomo controller at `127.0.0.1:59903`; the generated config's other settings were preserved, and the random secret is stored in the private file above. The FlClash app is currently stopped, so live node discovery, delay checks, and switching have not been performed. Start FlClash and run `codex-agent proxy status` to verify the controller and see the current route. The Agent reads the address FlClash actually saved. It discovers the groups used by matching OpenAI/ChatGPT rules or live connection chains, actively refreshes delay for Japan/Singapore leaves, tries them in measured order, and checks HTTPS/TLS to `proxy.probe_url` after each switch. This HTTP/TLS probe does not prove that Codex streaming or WebSocket requests work.
+
+`proxy.controller` defaults bound per-node delay timeout to 2500 ms, concurrency to 4, the delay phase to 15 seconds, and the whole selection to 40 seconds. `proxy.network_recovery` defaults to five explicit transport failures in 45 seconds before ending the current Codex process group and asking the proxy manager to select again. Silence alone does not trigger termination. Call deadlines, quota, auth, invalid schema, user stop, external SIGKILL and cgroup OOM are recorded separately. Retries resume the saved Codex session and use the existing bounded `proxy.retry_seconds`/`proxy.retry_cap` settings; no research experiment is dispatched during network retry.
+
+Useful read-only checks:
+
+```bash
+codex-agent proxy status       # actual current OpenAI/ChatGPT route when controller is enabled
+codex-agent doctor             # controller-independent checks and mail setup/queue state
+codex-agent mail-status        # address source, keyring status and durable outbox statuses
+```
+
+`codex-agent mail-retry` requests a real SMTP retry for pending notices. `codex-agent mail-setup` checks the existing local Secret Service entry first and prompts only if no saved SMTP credential exists. The `mail-to` file in the current private config directory takes precedence over the legacy source `private-config/mail-to`; a conflict is reported by status/doctor. An `smtp_accepted` notice means the SMTP server accepted the message, not that the recipient mailbox delivered it.
+
 ## Data layout
 
 New runs follow this shape. The full project, code, and experiment identity hashes remain in metadata; directory names are readable labels.
@@ -145,4 +163,4 @@ python3 -m py_compile agent.py lab.py paths.py research.py storage.py \
   migration.py doctor.py
 ```
 
-Tests use fake Codex, synthetic projects and local subprocesses. They do not represent a real Codex request, GPU training/evaluation, or a live proxy lifecycle.
+Tests use fake Codex, a local Mihomo controller stub, an SMTP mock, synthetic projects and local subprocesses. They do not make a real Codex request, run GPU training/evaluation, send email, or switch a live proxy. The current machine's FlClash controller remains disabled, so real node latency and target connectivity are explicitly unverified.

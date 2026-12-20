@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import selectors
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,7 @@ from proxy_manager import (
 
 HERE = Path(__file__).resolve().parent
 METRICS = ()  # Metrics are supplied by tasks, never a domain-specific scheduler constant.
+WORKER_SIGNAL = None
 
 
 def read(path):
@@ -192,6 +194,123 @@ def deadline(process, seconds):
         signal.alarm(0)
 
 
+TRANSPORT_FAILURE = re.compile(
+    r"reconnect(?:ing)?|stream disconnected|tls.{0,40}(?:eof|fail|reset)|"
+    r"failed to connect to.{0,100}websocket|connection failed.{0,100}(?:request|websocket)|"
+    r"websocket.{0,100}(?:disconnect|failed|closed|eof|reconnect)",
+    re.IGNORECASE,
+)
+_SECRET_TEXT = re.compile(
+    r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+|"
+    r"(bearer\s+)[A-Za-z0-9._~+/-]+=*|"
+    r"((?:api[_-]?key|token|password|secret)\s*[=:]\s*)[^\s,;]+"
+)
+
+
+def sanitized_transport_detail(value):
+    text = _SECRET_TEXT.sub(lambda match: next((group for group in match.groups() if group), "") + "[redacted]", str(value))
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]{12,}\b", "[redacted-key]", text)
+    return text[:500]
+
+
+def sanitized_model_detail(value):
+    text = _SECRET_TEXT.sub(lambda match: next((group for group in match.groups() if group), "") + "[redacted]", str(value))
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]{12,}\b", "[redacted-key]", text)
+    return text[-4096:]
+
+
+class NetworkFailureMonitor:
+    """Count explicit transport failures; silence alone never triggers recovery."""
+
+    def __init__(self, threshold=5, window_seconds=45):
+        self.threshold = max(2, int(threshold))
+        self.window_seconds = max(1, int(window_seconds))
+        self.events = []
+
+    def observe(self, text, *, now=None, structured=False):
+        if (not text or command_error(text) in ("configuration", "quota", "auth")
+                or not TRANSPORT_FAILURE.search(text)):
+            return False
+        timestamp = time.monotonic() if now is None else now
+        self.events = [item for item in self.events if timestamp - item[0] <= self.window_seconds]
+        source = "structured_event" if structured else "stderr"
+        clean = source + ": " + sanitized_transport_detail(text)
+        self.events.append((timestamp, clean, bool(structured)))
+        return len(self.events) >= self.threshold
+
+    def evidence(self):
+        return [item[1] for item in self.events[-8:]]
+
+
+def _oom_kill_count():
+    candidates = [Path("/sys/fs/cgroup/memory.events")]
+    try:
+        for line in Path("/proc/self/cgroup").read_text().splitlines():
+            hierarchy, _controllers, relative = line.split(":", 2)
+            if hierarchy == "0":
+                candidates.insert(0, Path("/sys/fs/cgroup") / relative.lstrip("/") / "memory.events")
+                break
+    except (OSError, ValueError):
+        pass
+    for path in candidates:
+        try:
+            for line in path.read_text().splitlines():
+                key, value = line.split()
+                if key == "oom_kill":
+                    return int(value)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _terminate_group(process, grace_seconds=2):
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=max(0.1, grace_seconds))
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _process_event_line(folder, line, events, session, metadata, errors, monitor):
+    events.write(line)
+    events.flush()
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return session, False
+    if event.get("type") == "thread.started":
+        current = event.get("thread_id")
+        if current:
+            if session and current != session:
+                raise ValueError("session mismatch")
+            session = current
+            write(folder / "session.json", session)
+            metadata["session"] = session
+    reported_model = event.get("model") or event.get("model_name")
+    if isinstance(reported_model, str) and reported_model.strip():
+        metadata["actual_model"] = reported_model
+    usage = event.get("usage") or event.get("token_usage")
+    if isinstance(usage, dict):
+        metadata["usage"] = usage
+    if event.get("type") in ("error", "turn.failed"):
+        errors.append(line)
+        message = event.get("message") or event.get("error") or ""
+        if isinstance(message, (dict, list)):
+            message = json.dumps(message, ensure_ascii=False)
+        return session, monitor.observe(str(message), structured=True)
+    return session, False
+
+
 def selected_model(config, state):
     failed = state["history"] and any("error" in job for job in state["history"][-1])
     if (
@@ -320,13 +439,19 @@ def drain_process_group(pgid, grace):
     return not forced
 
 
-def model(folder, config, state, descriptors, env):
+def model(folder, config, state, descriptors, env, manager=None):
     capabilities = state.get("codex_capabilities") or inspect_codex(config["codex"])
     command, model_name = codex_command(config, state, folder, capabilities)
     errors = []
     session = state["session"]
     stderr = folder / "stderr.log"
     started_at = time.monotonic()
+    proxy_options = config.get("proxy", {}) or {}
+    network_options = proxy_options.get("network_recovery", {}) or {}
+    monitor = NetworkFailureMonitor(
+        network_options.get("error_threshold", 5),
+        network_options.get("error_window_seconds", 45),
+    )
     metadata = {
         "cli_version": capabilities.get("version"),
         "requested_model": model_name or "CLI default",
@@ -336,86 +461,166 @@ def model(folder, config, state, descriptors, env):
         "arguments": command,
         "actual_model": "unknown",
         "usage": None,
+        "termination": None,
     }
     write(folder / "call-metadata.json", metadata)
     with (
         (folder / "prompt.txt").open() as prompt,
-        stderr.open("w") as err,
+        stderr.open("w", encoding="utf-8", errors="replace") as err,
         (folder / "events.jsonl").open("w") as events,
     ):
-        with (
-            subprocess.Popen(
-                command,
-                cwd=config["project"],
-                env=dict(env, CUDA_VISIBLE_DEVICES=""),
-                stdin=prompt,
-                stdout=subprocess.PIPE,
-                stderr=err,
-                text=True,
-                errors="replace",
-                start_new_session=True,
-                pass_fds=descriptors,
-            ) as process,
-            deadline(process, config["model_seconds"]),
-        ):
+        oom_before = _oom_kill_count()
+        with subprocess.Popen(
+            command,
+            cwd=config["project"],
+            env=dict(env, CUDA_VISIBLE_DEVICES=""),
+            stdin=prompt,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            start_new_session=True,
+            pass_fds=descriptors,
+        ) as process:
             write(folder / "pid.json", process.pid)
             log_event(
                 folder.parent,
                 f"Codex {'resume' if session else 'exec'} PID={process.pid} requested_model={model_name or 'CLI默认'} actual_model=unknown {folder.name}",
             )
+            selector = selectors.DefaultSelector()
+            streams = {process.stdout: "stdout", process.stderr: "stderr"}
+            buffers = {process.stdout: bytearray(), process.stderr: bytearray()}
+            for pipe in streams:
+                os.set_blocking(pipe.fileno(), False)
+                selector.register(pipe, selectors.EVENT_READ, streams[pipe])
+            termination_cause = None
+            termination_detail = []
+            termination_sent = False
+            deadline_at = started_at + config["model_seconds"]
+
+            def handle_line(kind, raw):
+                nonlocal session, termination_cause
+                text = raw.decode("utf-8", errors="replace")
+                if kind == "stderr":
+                    err.write(text)
+                    if not text.endswith("\n"):
+                        err.write("\n")
+                    err.flush()
+                    if not termination_cause and monitor.observe(text):
+                        termination_cause = "network_failure"
+                    return
+                line = text if text.endswith("\n") else text + "\n"
+                session, hit = _process_event_line(
+                    folder, line, events, session, metadata, errors, monitor
+                )
+                if hit and not termination_cause:
+                    termination_cause = "network_failure"
+
             try:
-                for line in process.stdout:
-                    events.write(line)
-                    events.flush()
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if event.get("type") == "thread.started":
-                        current = event["thread_id"]
-                        if session and current != session:
-                            raise ValueError("session mismatch")
-                        session = current
-                        write(folder / "session.json", session)
-                        metadata["session"] = session
-                    reported_model = event.get("model") or event.get("model_name")
-                    if isinstance(reported_model, str) and reported_model.strip():
-                        metadata["actual_model"] = reported_model
-                    usage = event.get("usage") or event.get("token_usage")
-                    if isinstance(usage, dict):
-                        metadata["usage"] = usage
-                    if event.get("type") in ("error", "turn.failed"):
-                        errors.append(line)
+                while selector.get_map() or process.poll() is None:
+                    if not termination_cause and paths.internal_path(folder.parent, "STOP").exists():
+                        termination_cause = "user_stop"
+                    elif not termination_cause and WORKER_SIGNAL is not None:
+                        termination_cause = "external_signal"
+                    elif not termination_cause and time.monotonic() >= deadline_at:
+                        termination_cause = "call_deadline"
+                    if termination_cause and not termination_sent:
+                        termination_detail = monitor.evidence()
+                        metadata["termination"] = termination_cause
+                        metadata["termination_evidence"] = termination_detail
+                        _terminate_group(
+                            process,
+                            network_options.get("terminate_grace_seconds", 2),
+                        )
+                        termination_sent = True
+                    for key, _mask in selector.select(timeout=0.2):
+                        pipe, kind = key.fileobj, key.data
+                        try:
+                            chunk = os.read(pipe.fileno(), 65536)
+                        except BlockingIOError:
+                            continue
+                        if not chunk:
+                            selector.unregister(pipe)
+                            residue = buffers[pipe]
+                            if residue:
+                                handle_line(kind, bytes(residue))
+                                residue.clear()
+                            pipe.close()
+                            continue
+                        residue = buffers[pipe]
+                        residue.extend(chunk)
+                        while True:
+                            split = residue.find(b"\n")
+                            if split < 0:
+                                break
+                            line = bytes(residue[:split + 1])
+                            del residue[:split + 1]
+                            handle_line(kind, line)
+                code = process.wait()
+            except InterruptedError:
+                termination_cause = (
+                    "user_stop"
+                    if paths.internal_path(folder.parent, "STOP").exists()
+                    else "external_signal"
+                )
+                metadata["termination"] = termination_cause
+                _terminate_group(process, network_options.get("terminate_grace_seconds", 2))
                 code = process.wait()
             except BaseException:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    process.wait()
+                _terminate_group(process, network_options.get("terminate_grace_seconds", 2))
                 raise
+            finally:
+                selector.close()
+                for pipe in (process.stdout, process.stderr):
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
             clean_exit = drain_process_group(
                 process.pid, config.get("codex_exit_grace_seconds", 5)
             )
+        oom_after = _oom_kill_count()
     metadata.update(
         session=session,
         elapsed_seconds=round(time.monotonic() - started_at, 3),
     )
+    metadata["exit_code"] = code
+    if metadata.get("termination") is None:
+        metadata["termination"] = "completed" if code == 0 else "process_exit"
     write(folder / "call-metadata.json", metadata)
     log_event(
         folder.parent,
         f"Codex exit={code} session={session} elapsed={metadata['elapsed_seconds']}s actual_model={metadata['actual_model']}",
     )
-    result = {"exit": code, "session": session, "call_metadata": str(folder / "call-metadata.json")}
+    result = {"exit": code, "session": session, "call_metadata": str(folder / "call-metadata.json"),
+              "termination_cause": metadata.get("termination")}
     error_text = "".join(errors) + tail(stderr)
-    if not clean_exit:
+    if termination_cause == "network_failure":
+        detail = "Repeated explicit Codex transport failures: " + " | ".join(termination_detail)
+        if manager is not None:
+            try:
+                switched = manager.recover_network_fault(
+                    stop_requested=lambda: paths.internal_path(folder.parent, "STOP").exists()
+                )
+                detail += "; node selection " + ("completed" if switched else "deferred or unavailable")
+            except Exception as exc:
+                detail += f"; node selection error {type(exc).__name__}"
+        result.update(error="network", detail=sanitized_transport_detail(detail))
+    elif termination_cause == "call_deadline":
+        result.update(error="model_deadline",
+                      detail=f"Codex call reached configured model_seconds={config['model_seconds']}")
+    elif termination_cause == "user_stop":
+        result.update(error="interrupted", detail="user stop requested during Codex call")
+    elif termination_cause == "external_signal":
+        result.update(error="external_signal", detail="worker received an external signal")
+    elif code == -signal.SIGKILL:
+        oom_delta = (oom_after - oom_before) if oom_before is not None and oom_after is not None else None
+        if oom_delta is not None and oom_delta > 0:
+            result.update(error="oom_killed", detail="cgroup memory.events recorded an OOM kill",
+                          termination_cause="oom", oom_kill_delta=oom_delta)
+        else:
+            result.update(error="external_sigkill",
+                          detail="Codex exited by SIGKILL without deadline, user-stop, or OOM evidence")
+    elif not clean_exit:
         result["error"] = "model_process_leak"
     elif (
         code
@@ -423,9 +628,7 @@ def model(folder, config, state, descriptors, env):
         or not (folder / "answer.json").exists()
         or (errors and command_error(error_text) == "configuration")
     ):
-        result["error"] = (
-            "model_killed" if code == -signal.SIGKILL else command_error(error_text)
-        )
+        result["error"] = command_error(error_text)
         if result["error"] == "code_bug":
             result["error"] = "model_error"
         if result["error"] == "quota":
@@ -437,6 +640,17 @@ def model(folder, config, state, descriptors, env):
             result["answer"] = read(folder / "answer.json")
         except (OSError, ValueError) as exc:
             result.update(error="invalid_json", detail=f"Codex final JSON could not be parsed: {exc}")
+    if result.get("error") == "external_sigkill":
+        metadata["termination"] = "external_sigkill"
+    elif result.get("error") == "oom_killed":
+        metadata["termination"] = "oom"
+    elif result.get("error") == "model_process_leak":
+        metadata["termination"] = "process_group_leak"
+    result["termination_cause"] = metadata["termination"]
+    if result.get("detail"):
+        result["detail"] = sanitized_model_detail(result["detail"])
+    metadata["classification"] = result.get("error", "success")
+    write(folder / "call-metadata.json", metadata)
     return result
 
 
@@ -590,8 +804,12 @@ def experiment(folder, config, descriptors):
 
 def worker(root, folder, descriptors):
     def requested_stop(signum, frame):
+        global WORKER_SIGNAL
+        WORKER_SIGNAL = signum
         raise InterruptedError(f"worker received signal {signum}")
 
+    global WORKER_SIGNAL
+    WORKER_SIGNAL = None
     signal.signal(signal.SIGTERM, requested_stop)
     signal.signal(signal.SIGINT, requested_stop)
     try:
@@ -600,11 +818,16 @@ def worker(root, folder, descriptors):
         if state["phase"] == "model":
             manager = ProxyManager(config.get("proxy", {}))
             with manager.acquire() as (env, lease):
-                result = model(folder, config, state, descriptors + lease, env)
+                result = model(folder, config, state, descriptors + lease, env, manager)
                 write(folder / "done.json", result)
             return
         else:
             result = experiment(folder, config, descriptors)
+    except InterruptedError as exc:
+        if (folder / "done.json").exists():
+            return
+        result = {"error": "interrupted", "detail": str(exc),
+                  "termination_cause": "user_stop"}
     except ProxyError as exc:
         traceback.print_exc()
         if (folder / "done.json").exists():
@@ -1306,6 +1529,11 @@ def consume(root, state, config, result):
     folder = Path(state["folders"][0])
     if (folder / "session.json").exists():
         state["session"] = read(folder / "session.json")
+    if paths.internal_path(root, "STOP").exists():
+        state.update(phase="paused", reason="interrupted", pause_detail="user stop requested")
+        write(paths.internal_path(root, "state.json"), state)
+        log_event(root, "user stop recorded after current call terminated")
+        return
     if "error" in result:
         kind = result["error"]
         if result.get("detail"):
@@ -1777,22 +2005,19 @@ def phase_gate(phase):
 
 
 def notify(root, config, state):
-    if not (paths.CONFIG / "mail-to").is_file():
-        return
-    try:
-        path = mail_notice.enqueue(root, config, state, best(state, config))
-        if path.exists():
-            result = subprocess.run(
-                ["/usr/bin/python3", "-E", str(HERE / "mail_notice.py"), "flush"],
-                env=clean_env(),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=35,
-            )
-            log_event(root, "邮件：" + (result.stdout or result.stderr).strip()[:200])
-    except Exception as exc:
-        print("邮件通知异常：", type(exc).__name__, file=sys.stderr)
+    event_type = "failed" if state.get("phase") == "failed" else "terminal"
+    notice = mail_notice.notify_terminal(
+        root, config, state, best(state, config), event_type=event_type
+    )
+    status = "queued" if notice else "enqueue_failed"
+    resolution = mail_notice.address_resolution()
+    if not resolution["address"]:
+        status = "notification_not_configured"
+    log_event(
+        root,
+        f"notification event={event_type} status={status} "
+        f"recipient_source={resolution.get('source') or 'none'}",
+    )
 
 
 @contextmanager
@@ -1954,12 +2179,21 @@ def schedule(root, resume, inherited, config, state):
             root,
             f"round={state['round']} phase={phase} {state.get('reason', '')} retry_at={state.get('retry_at', '-')}",
         )
-        if stop.exists() or phase in ("paused", "done"):
+        if stop.exists() and phase not in ("paused", "done"):
+            state.update(phase="paused", reason="interrupted", pause_detail="user stop requested")
+            write(paths.internal_path(root, "state.json"), state)
+            log_event(root, "user stop requested; scheduler paused")
+            print("paused interrupted", flush=True)
+            return
+        if phase in ("paused", "done"):
             print(phase, state.get("reason", ""), flush=True)
             return
         if phase in ("ready", "waiting"):
             while time.time() < state.get("retry_at", 0):
                 if stop.exists():
+                    state.update(phase="paused", reason="interrupted", pause_detail="user stop requested during retry wait")
+                    write(paths.internal_path(root, "state.json"), state)
+                    log_event(root, "user stop requested during retry wait")
                     return
                 time.sleep(min(2, max(0, state["retry_at"] - time.time())))
             if state.get("quota_timeout_pending") and time.time() >= state.get(
@@ -2005,6 +2239,8 @@ def schedule(root, resume, inherited, config, state):
         elif phase in ("model", "batch"):
             with phase_gate(phase) as gate:
                 if stop.exists():
+                    state.update(phase="paused", reason="interrupted", pause_detail="user stop requested")
+                    write(paths.internal_path(root, "state.json"), state)
                     return
                 results = barrier(root, list(map(Path, state["folders"])), gate)
                 proxy_recovery_error = None

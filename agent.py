@@ -52,8 +52,8 @@ def proxy_command(action):
         print("代理恢复自动管理；将在下一次模型阶段结束且无 Agent 租约时关闭")
     else:
         mode = "人工保持开启" if manager.hold.exists() else "自动管理"
-        listening = "正在监听" if manager.listening() else "未监听"
-        print(f"{mode}，{config['url']} {listening}")
+        snapshot = manager.status_snapshot()
+        print(mode + "；代理状态：" + json.dumps(snapshot, ensure_ascii=False, indent=2))
 
 
 def current(directory):
@@ -267,6 +267,13 @@ def status(root):
         f"每 {config.get('session_rollover_rounds', 0)} 轮"
         if config.get("session_rollover_rounds")
         else "关闭",
+    )
+    mail = lab.mail_notice.status_snapshot()
+    print(
+        "邮件通知：",
+        "收件地址已配置" if mail["recipient_configured"] else "notification_not_configured",
+        "来源：" + (mail["recipient_source"] or "none"),
+        "队列：" + json.dumps(mail["counts"], ensure_ascii=False),
     )
     if state.get("retry_at"):
         print("下次允许重试：", time.ctime(state["retry_at"]))
@@ -717,6 +724,7 @@ def main():
         "mail-setup", help="本机密钥环设置 QQ 邮箱授权码，验证登录并补发通知"
     )
     commands.add_parser("mail-retry", help="补发未发送的任务通知")
+    commands.add_parser("mail-status", help="查看收件配置、密钥环状态和持久通知队列")
     proxy = commands.add_parser("proxy", help="管理本机共享代理的人工占用")
     proxy.add_argument("proxy_action", choices=("keep-on", "auto", "status"))
     storage_parser = commands.add_parser("storage", help="审计及安全清理 Agent 存储")
@@ -765,12 +773,15 @@ def main():
                 "--conda", help="仅在安全阶段显式更换后续训练和评估环境"
             )
     args = parser.parse_args()
-    if args.action in ("mail-setup", "mail-retry"):
-        action = "setup" if args.action == "mail-setup" else "flush"
+    if args.action in ("mail-setup", "mail-retry", "mail-status"):
+        action = {"mail-setup": "setup", "mail-retry": "flush --force",
+                  "mail-status": "status"}[args.action]
         os.execv(
-            "/usr/bin/python3",
-            ["python3", "-I", str(lab.HERE / "mail_notice.py"), action],
+            sys.executable,
+            [sys.executable, "-I", str(lab.HERE / "mail_notice.py"), *action.split()],
         )
+    if args.action in ("start", "resume"):
+        lab.mail_notice.kick()
     if args.action == "proxy":
         proxy_command(args.proxy_action)
         return

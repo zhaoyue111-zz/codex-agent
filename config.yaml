@@ -45,6 +45,18 @@ proxy:
   backoff: 2
   retry_seconds: 60
   retry_cap: 3600
+  controller:
+    auto_discover: true
+    secret_file: proxy-controller.secret
+    delay_timeout_ms: 2500
+    delay_concurrency: 4
+    delay_total_timeout_seconds: 15
+    selection_timeout_seconds: 40
+    selection_probe_timeout_seconds: 5
+  network_recovery:
+    error_threshold: 5
+    error_window_seconds: 45
+    terminate_grace_seconds: 2
 
 offline:
   weights: []

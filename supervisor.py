@@ -16,6 +16,7 @@ import sys
 import time
 
 import lab
+import mail_notice
 import paths
 
 
@@ -101,6 +102,20 @@ def _pause(root, state, reason, detail):
     state.pop("recovery_phase", None)
     lab.write(paths.internal_path(root, "state.json"), state)
     lab.log_event(root, f"supervisor paused: {reason}: {detail}")
+    try:
+        config = _read(paths.internal_path(root, "config.json"), {}) or {}
+        mail_notice.notify_terminal(
+            root, config, state, event_type="supervisor_pause"
+        )
+        resolution = mail_notice.address_resolution()
+        lab.log_event(
+            root,
+            "notification event=supervisor_pause status="
+            + ("queued" if resolution.get("address") else "notification_not_configured")
+            + " recipient_source=" + (resolution.get("source") or "none"),
+        )
+    except Exception as exc:
+        lab.log_event(root, f"notification enqueue error: {type(exc).__name__}")
 
 
 def _fault_class(state, root):

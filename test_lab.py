@@ -51,7 +51,8 @@ class LabTest(unittest.TestCase):
             str(path),
         ]
         env = dict(
-            os.environ, HOME=str(self.base), CODEX_LAB_HOME=str(self.base), ALL_PROXY="invalid", https_proxy="invalid"
+            os.environ, HOME=str(self.base), CODEX_LAB_HOME=str(self.base), ALL_PROXY="invalid", https_proxy="invalid",
+            CODEX_AGENT_MAIL_DISABLE_DISPATCH="1",
         )
         if background:
             return subprocess.Popen(command, env=env)
@@ -253,7 +254,7 @@ class LabTest(unittest.TestCase):
         self.config.update(model_seconds=1)
         (self.base / "fault").write_text("sleep")
         self.cli("start")
-        self.assertEqual(self.state()["reason"], "model_killed")
+        self.assertEqual(self.state()["reason"], "model_deadline")
         self.assertEqual(self.state()["round"], 0)
 
     def test_cross_run_gate(self):

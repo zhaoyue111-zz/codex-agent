@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import lab
 import paths
+import mail_notice
 import supervisor
 
 
@@ -18,6 +19,12 @@ class SupervisorTests(unittest.TestCase):
         self.root.mkdir()
         self.project = Path(self.tmp.name) / "project"
         self.project.mkdir()
+        state_patch = patch.object(paths, "STATE", self.root / "data")
+        state_patch.start()
+        self.addCleanup(state_patch.stop)
+        kick_patch = patch.object(mail_notice, "kick")
+        kick_patch.start()
+        self.addCleanup(kick_patch.stop)
         lab.write(paths.internal_path(self.root, "config.json"), {"project": str(self.project), "supervisor_restart_budget": 2})
         lab.write(paths.internal_path(self.root, "state.json"), {
             "phase": "scheduler_fault", "recovery_phase": "ready", "round": 2,

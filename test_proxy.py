@@ -110,7 +110,18 @@ class ProxyTest(unittest.TestCase):
             self.wait_for(lambda: (self.base / "sleeping").exists())
             process.terminate()
             process.wait(timeout=12)
-            self.assertEqual(self.timeline(), ["on", "probe", "model", "off"])
+            diagnostic_paths = [self.manager.events, self.root / "scheduler.log",
+                                self.root / "scheduler.stderr.log"]
+            diagnostic_paths.extend(self.root.rglob("call-metadata.json"))
+            diagnostic_paths.extend(self.root.rglob("done.json"))
+            diagnostic_paths.extend(self.root.rglob("stderr.log"))
+            diagnostic_paths.extend(self.root.rglob("worker.stderr.log"))
+            diagnostic_paths.extend(self.manager.lease_directory.glob("*.json"))
+            diagnostics = "\n".join(
+                path.name + ":\n" + path.read_text(errors="replace")[-5000:]
+                for path in diagnostic_paths if path.exists()
+            )
+            self.assertEqual(self.timeline(), ["on", "probe", "model", "off"], diagnostics)
         finally:
             if process.poll() is None:
                 process.kill()

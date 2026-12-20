@@ -18,7 +18,9 @@ class AgentTest(unittest.TestCase):
         self.project = self.home / "first project"
         self.other = self.home / "second"
         self.store = self.home / "runtime-state/projects"
-        self.env = dict(HOME=str(self.home), CODEX_LAB_HOME=str(self.home), PATH=f"{self.home}/bin:/usr/bin:/bin")
+        self.env = dict(HOME=str(self.home), CODEX_LAB_HOME=str(self.home),
+                        PATH=f"{self.home}/bin:/usr/bin:/bin",
+                        CODEX_AGENT_MAIL_DISABLE_DISPATCH="1")
         tools = self.home / "bin"
         tools.mkdir()
         installed = shutil.which("codex-agent")

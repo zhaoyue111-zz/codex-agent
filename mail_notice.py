@@ -1,4 +1,15 @@
-import paths
+"""Persistent, non-blocking SMTP notification outbox.
+
+The CLI deliberately bootstraps imports from this source directory so
+``python -I /path/to/mail_notice.py`` is independent of the caller's cwd and
+cannot import a same-named module from a research project.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from email.message import EmailMessage
+import fcntl
 import getpass
 import hashlib
 import json
@@ -6,20 +17,76 @@ import os
 from pathlib import Path
 import smtplib
 import ssl
+import subprocess
 import sys
 import tempfile
-from email.message import EmailMessage
+import time
+
+SOURCE_DIR = Path(__file__).resolve().parent
+if str(SOURCE_DIR) not in sys.path:
+    sys.path.insert(0, str(SOURCE_DIR))
+
+import paths
+
+
+MAX_BACKOFF_SECONDS = 3600
+BASE_BACKOFF_SECONDS = 60
 
 
 def directory():
     return paths.STATE / "mail"
 
 
+def _write_json(path: Path, value):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".notice-", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=2, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def address_resolution():
+    checked = []
+    values = []
+    for path in paths.mail_to_candidates():
+        checked.append(str(path))
+        try:
+            value = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if value:
+            values.append((path, value))
+    if not values:
+        return {"address": None, "source": None, "checked_paths": checked, "conflict": False}
+    chosen_path, chosen = values[0]
+    distinct = {value for _path, value in values}
+    return {
+        "address": chosen,
+        "source": str(chosen_path),
+        "checked_paths": checked,
+        "conflict": len(distinct) > 1,
+        "conflict_paths": [str(path) for path, _value in values] if len(distinct) > 1 else [],
+    }
+
+
 def address():
-    return (paths.CONFIG / "mail-to").read_text().strip()
+    return address_resolution()["address"]
 
 
 def keyring(save=False):
+    mailbox = address()
+    if not mailbox:
+        raise LookupError("mail-to is not configured")
     import gi
 
     gi.require_version("Secret", "1")
@@ -30,8 +97,11 @@ def keyring(save=False):
         Secret.SchemaFlags.NONE,
         {"account": Secret.SchemaAttributeType.STRING},
     )
-    attributes = {"account": address()}
+    attributes = {"account": mailbox}
     if save:
+        existing = Secret.password_lookup_sync(schema, attributes, None)
+        if existing:
+            return existing
         if not sys.stdin.isatty():
             raise ValueError("interactive terminal required")
         password = getpass.getpass("请输入本机 QQ 邮箱 SMTP 授权码（不回显）：").strip()
@@ -44,6 +114,7 @@ def keyring(save=False):
             None,
         ):
             raise ValueError("keyring unavailable")
+        return password
     return Secret.password_lookup_sync(schema, attributes, None)
 
 
@@ -55,107 +126,322 @@ def summary(config, state, winner):
         "search_limit": "实验组数用完",
         "agent_stop": "模型结束任务",
         "auth": "登录失效",
-        "network": "网络异常",
+        "network": "网络恢复次数用完",
         "proxy": "代理异常",
-        "quota": "额度不足",
+        "quota": "额度不足，等待恢复",
         "quota_timeout": "额度在恢复时间后 30 分钟内仍不可用",
-        "model_killed": "模型超时或被终止",
+        "model_killed": "模型被终止（原因详见本机日志）",
+        "model_deadline": "模型调用达到期限",
+        "external_sigkill": "模型进程收到外部 SIGKILL",
+        "oom_killed": "模型进程被 OOM 终止",
+        "interrupted": "用户停止",
+        "external_signal": "模型进程收到外部信号",
         "program": "程序错误",
-        "interrupted": "进程中断",
-        "cuda_oom": "显存不足",
+        "code_bug": "程序错误",
+        "scheduler_fault_fused": "调度器恢复已熔断",
+        "supervisor_budget_exhausted": "监督器恢复预算用完",
+        "maintenance_failed": "维护修复失败",
+        "maintenance_budget_exhausted": "维护预算用完",
         "low_disk": "磁盘空间不足",
         "config_error": "配置错误",
+        "completion_incomplete": "任务交付项未完成",
+        "invalid_response_exhausted": "模型回复校验重试用尽",
         "exception": "调度器异常",
     }
     reason = state.get("reason", "")
+    phase = state.get("phase", "failed")
     outcome = (
         "成功"
         if reason == "target"
         else (
-            "失败"
-            if state["phase"] != "done"
-            or not winner
-            or reason in ("repair_limit", "quota_timeout")
-            else "结束，未达标"
+            "结束，未达标"
+            if phase == "done" and reason not in ("repair_limit", "quota_timeout")
+            else "失败"
         )
     )
     cause = reasons.get(reason, "请查看本地日志")
-    name = Path(config["project"]).name.replace("\n", " ").replace("\r", " ")[:72]
+    name = Path(config.get("project", "unknown")).name.replace("\n", " ").replace("\r", " ")[:72]
     lines = [
-        f"{name}：{outcome}，{cause}。第 {state['round']} 轮，共 {state['searches']} 组。"
+        f"{name}：{outcome}，{cause}。第 {state.get('round', 0)} 轮，共 {state.get('searches', 0)} 组。"
     ]
     if winner:
-        metric = config["metric"]
-        lines.append(
-            f"最佳验证 {metric}={winner['validation'][metric]:.4f}，目标 {config['target']}。"
-        )
-    if state["history"]:
+        metric = config.get("metric", "metric")
+        value = (winner.get("validation") or {}).get(metric)
+        if isinstance(value, (int, float)):
+            lines.append(f"最佳验证 {metric}={value:.4f}，目标 {config.get('target')}。")
+    history = state.get("history", [])
+    if history:
         errors = {
-            reasons.get(job["error"], "运行错误")
-            for job in state["history"][-1]
-            if "error" in job
+            reasons.get(job.get("error"), "运行错误")
+            for job in history[-1]
+            if isinstance(job, dict) and "error" in job
         }
         if errors:
             lines.append("末轮异常：" + "、".join(sorted(errors)) + "。")
+    detail = state.get("pause_detail")
+    if detail:
+        lines.append("本地诊断：" + str(detail).replace("\n", " ")[:500])
     return {"subject": f"[Codex Lab] {name} {outcome}", "body": "\n".join(lines)}
 
 
-def enqueue(root, config, state, winner):
+def _event_id(root, state, event_type):
+    identity = {
+        "root": str(Path(root).resolve()),
+        "phase": state.get("phase"),
+        "reason": state.get("reason"),
+        "round": state.get("round", 0),
+        "searches": state.get("searches", 0),
+        "folders": state.get("folders", []),
+        "fingerprint": (state.get("scheduler_fault") or {}).get("fingerprint"),
+    }
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def enqueue(root, config, state, winner=None, *, event_type="terminal"):
     mailbox = directory()
     mailbox.mkdir(mode=0o700, parents=True, exist_ok=True)
+    resolution = address_resolution()
     notice = summary(config, state, winner)
-    notice["to"] = address()
-    payload = json.dumps(notice, ensure_ascii=False)
-    key = hashlib.sha256((str(root) + payload).encode()).hexdigest()
-    path = mailbox / (key + ".json")
-    if not path.with_suffix(".sent").exists():
-        with tempfile.NamedTemporaryFile(mode="w", dir=mailbox, delete=False) as temp:
-            temp.write(payload)
-        os.replace(temp.name, path)
+    notice.update(
+        id=_event_id(root, state, event_type),
+        event_type=event_type,
+        phase=state.get("phase"),
+        reason=state.get("reason"),
+        root=str(Path(root).resolve()),
+        to=resolution["address"],
+        recipient_source=resolution["source"],
+        checked_paths=resolution["checked_paths"],
+        recipient_conflict=resolution["conflict"],
+        status="queued" if resolution["address"] else "notification_not_configured",
+        attempts=0,
+        next_attempt_at=time.time() if resolution["address"] else None,
+        created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    )
+    path = mailbox / (notice["id"] + ".json")
+    if not path.exists():
+        _write_json(path, notice)
     return path
 
 
-def flush(password):
-    import fcntl
+def notify_terminal(root, config, state, winner=None, *, event_type="terminal"):
+    try:
+        path = enqueue(root, config, state, winner, event_type=event_type)
+        kick()
+        return path
+    except Exception as exc:
+        try:
+            directory().mkdir(mode=0o700, parents=True, exist_ok=True)
+            with (directory() / "dispatcher.log").open("a", encoding="utf-8") as stream:
+                print(datetime.now(timezone.utc).isoformat(), "enqueue_error", type(exc).__name__, file=stream)
+        except OSError:
+            pass
+        return None
 
+
+def _reschedule(notice, status, error_type, now):
+    notice["attempts"] = int(notice.get("attempts", 0)) + 1
+    delay = min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * (2 ** min(10, notice["attempts"] - 1)))
+    notice.update(
+        status=status,
+        last_error=error_type,
+        last_attempt_at=now,
+        next_attempt_at=now + delay,
+    )
+
+
+def flush(password=None, *, force=False):
     mailbox = directory()
     mailbox.mkdir(mode=0o700, parents=True, exist_ok=True)
+    resolution = address_resolution()
+    accepted = failed = waiting = unconfigured = 0
     with (mailbox / "lock").open("a") as lock:
+        os.chmod(mailbox / "lock", 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX)
         for path in sorted(mailbox.glob("*.json")):
-            notice = json.loads(path.read_text())
-            if notice["to"] != address() or path.with_suffix(".sent").exists():
+            try:
+                notice = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if (path.with_suffix(".sent")).exists() or notice.get("status") == "smtp_accepted":
+                continue
+            if not resolution["address"]:
+                notice.update(
+                    status="notification_not_configured",
+                    to=None,
+                    recipient_source=None,
+                    checked_paths=resolution["checked_paths"],
+                    next_attempt_at=None,
+                )
+                _write_json(path, notice)
+                unconfigured += 1
+                continue
+            now = time.time()
+            if (not force and isinstance(notice.get("next_attempt_at"), (int, float))
+                    and notice["next_attempt_at"] > now):
+                waiting += 1
+                continue
+            notice["to"] = resolution["address"]
+            notice["recipient_source"] = resolution["source"]
+            notice["checked_paths"] = resolution["checked_paths"]
+            notice["recipient_conflict"] = resolution["conflict"]
+            try:
+                credential = password if password is not None else keyring()
+            except Exception as exc:
+                credential = None
+                credential_error = type(exc).__name__
+            else:
+                credential_error = "keyring_secret_unavailable" if not credential else None
+            if not credential:
+                _reschedule(notice, "retry_wait", credential_error, now)
+                _write_json(path, notice)
+                failed += 1
                 continue
             message = EmailMessage()
             message["From"] = message["To"] = notice["to"]
             message["Subject"] = notice["subject"]
-            message["Message-ID"] = f"<{path.stem}@codex-lab.local>"
+            message["Message-ID"] = f"<{notice['id']}@codex-lab.local>"
             message.set_content(notice["body"])
+            try:
+                with smtplib.SMTP_SSL(
+                    "smtp.qq.com", 465, timeout=12, context=ssl.create_default_context()
+                ) as smtp:
+                    smtp.login(notice["to"], credential)
+                    smtp.send_message(message)
+            except Exception as exc:
+                _reschedule(notice, "send_failed", type(exc).__name__, now)
+                _write_json(path, notice)
+                failed += 1
+            else:
+                notice.update(
+                    status="smtp_accepted",
+                    smtp_accepted_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    next_attempt_at=None,
+                    last_error=None,
+                )
+                _write_json(path, notice)
+                accepted += 1
+    return {"smtp_accepted": accepted, "send_failed": failed,
+            "retry_wait": waiting, "notification_not_configured": unconfigured}
+
+
+def kick(*, force=False):
+    """Start one detached outbox drain; SMTP never runs on the scheduler stack."""
+    if os.environ.get("CODEX_AGENT_MAIL_DISABLE_DISPATCH") == "1":
+        return None
+    mailbox = directory()
+    try:
+        mailbox.mkdir(mode=0o700, parents=True, exist_ok=True)
+        output = (mailbox / "dispatcher.log").open("a", encoding="utf-8")
+        command = [sys.executable, "-I", str(Path(__file__).resolve()), "flush"]
+        if force:
+            command.append("--force")
+        process = subprocess.Popen(
+            command,
+            cwd=str(SOURCE_DIR),
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=output,
+            start_new_session=True,
+            close_fds=True,
+        )
+        output.close()
+        return process.pid
+    except Exception as exc:
+        try:
+            with (mailbox / "dispatcher.log").open("a", encoding="utf-8") as stream:
+                print(datetime.now(timezone.utc).isoformat(), "dispatch_start_failed", type(exc).__name__, file=stream)
+        except OSError:
+            pass
+        return None
+
+
+def status_snapshot(*, check_keyring=False):
+    resolution = address_resolution()
+    counts = {}
+    pending = []
+    mailbox = directory()
+    try:
+        notices = list(mailbox.glob("*.json"))
+    except OSError:
+        notices = []
+    for path in notices:
+        try:
+            notice = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            counts["invalid"] = counts.get("invalid", 0) + 1
+            continue
+        status = notice.get("status", "queued")
+        counts[status] = counts.get(status, 0) + 1
+        pending.append({
+            "id": notice.get("id", path.stem),
+            "status": status,
+            "reason": notice.get("reason"),
+            "attempts": notice.get("attempts", 0),
+            "next_attempt_at": notice.get("next_attempt_at"),
+            "last_error": notice.get("last_error"),
+        })
+    credential = "not_checked"
+    if check_keyring:
+        if not resolution["address"]:
+            credential = "no_recipient"
+        else:
+            try:
+                credential = "present" if keyring() else "missing"
+            except Exception as exc:
+                credential = "unavailable:" + type(exc).__name__
+    return {
+        "recipient_configured": bool(resolution["address"]),
+        "recipient_source": resolution["source"],
+        "checked_paths": resolution["checked_paths"],
+        "recipient_conflict": resolution["conflict"],
+        "recipient_priority": "current config directory, then legacy source private-config",
+        "credential_status": credential,
+        "outbox_directory": str(mailbox),
+        "counts": counts,
+        "pending": pending,
+    }
+
+
+def summary_for_status():
+    return status_snapshot(check_keyring=True)
+
+
+def main(argv=None):
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if not arguments or arguments[0] not in ("setup", "flush", "status"):
+        raise SystemExit("usage: mail_notice.py setup|flush [--force]|status")
+    action = arguments[0]
+    force = "--force" in arguments[1:]
+    try:
+        if action == "status":
+            print(json.dumps(status_snapshot(check_keyring=True), ensure_ascii=False, indent=2))
+            return 0
+        if action == "flush" and not address():
+            result = flush(None, force=force)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+        password = keyring(save=action == "setup")
+        if not password:
+            result = flush(None, force=force)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+        if action == "setup":
             with smtplib.SMTP_SSL(
                 "smtp.qq.com", 465, timeout=12, context=ssl.create_default_context()
-            ) as smtp:
-                smtp.login(address(), password)
-                smtp.send_message(message)
-                path.rename(path.with_suffix(".sent"))
-            print("SMTP 已接受通知")
+            ) as server:
+                server.login(address(), password)
+            print("SMTP 登录验证通过")
+        result = flush(password, force=force or action == "setup")
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        # Never include exception text from an authentication provider or SMTP.
+        print("mail operation failed:", type(exc).__name__, file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
     os.environ.setdefault(
         "DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{os.getuid()}/bus"
     )
-    try:
-        password = keyring(sys.argv[1] == "setup")
-        if not password:
-            sys.exit("未设置 SMTP 授权码，邮件保留待发；请运行 codex-agent mail-setup")
-        if sys.argv[1] == "setup":
-            with smtplib.SMTP_SSL(
-                "smtp.qq.com", 465, timeout=12, context=ssl.create_default_context()
-            ) as server:
-                server.login(address(), password)
-            print("SMTP 登录验证通过")
-        flush(password)
-    except Exception as exc:
-        sys.exit(
-            "发信或密钥环错误：" + type(exc).__name__ + "；请检查 SMTP 授权码及网络。"
-        )
+    raise SystemExit(main())

@@ -65,6 +65,16 @@ def inspect(*, smoke=False):
         add("config", False, f"{type(exc).__name__}: {exc}")
     add("pytest", bool(shutil.which("pytest") or _module_exists("pytest")), "pytest available for local regressions")
     add("maintenance_auto_repair", True, "partial self-repair only: candidate patches are saved for review; no automatic deployment")
+    mail = lab.mail_notice.status_snapshot(check_keyring=True)
+    add(
+        "mail_notification_config",
+        mail["recipient_configured"],
+        "recipient source=" + (mail["recipient_source"] or "none")
+        + "; checked=" + ", ".join(mail["checked_paths"])
+        + "; priority=" + mail["recipient_priority"]
+        + "; credential=" + mail["credential_status"]
+        + "; outbox=" + json.dumps(mail["counts"], ensure_ascii=False),
+    )
     if smoke:
         if not capabilities:
             add("codex_smoke", False, "skipped because CLI capability checks failed")
