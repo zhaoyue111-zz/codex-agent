@@ -9,10 +9,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import ipaddress
+import errno
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import stat
 import tempfile
 from typing import Any
@@ -183,7 +185,7 @@ def resolve_controller(proxy_config: dict[str, Any] | None = None, *, persist_se
             return None, f"cannot store controller secret in private config: {type(exc).__name__}"
         except ControllerError as exc:
             return None, str(exc)
-    elif source == "Codex private config":
+    elif source == "Codex private config" and persist_secret:
         try:
             mode = stat.S_IMODE(secret_path.stat().st_mode)
             if mode & 0o077:
@@ -213,7 +215,13 @@ class MihomoController:
         except HTTPError as exc:
             raise ControllerError(f"controller HTTP {exc.code} for {method} {path.split('?')[0]}") from exc
         except (OSError, URLError, TimeoutError) as exc:
-            raise ControllerError(f"controller {method} {path.split('?')[0]} failed: {type(exc).__name__}") from exc
+            reason = exc.reason if isinstance(exc, URLError) else exc
+            category = _transport_error_category(reason)
+            cause_type = type(reason).__name__
+            wrapper = "URLError: " if isinstance(exc, URLError) else ""
+            raise ControllerError(
+                f"controller {method} {path.split('?')[0]} failed: {category} ({wrapper}{cause_type})"
+            ) from exc
         if not body:
             return None
         try:
@@ -252,6 +260,30 @@ class MihomoController:
 
     def select(self, group: str, member: str):
         self.request("PUT", f"/proxies/{quote(group, safe='')}", {"name": member})
+
+
+def _transport_error_category(reason):
+    """Expose useful socket failure classes without copying unsafe error text."""
+    if isinstance(reason, (TimeoutError,)):
+        return "timeout"
+    if isinstance(reason, socket.gaierror):
+        return "dns"
+    if isinstance(reason, ConnectionRefusedError):
+        return "connection_refused"
+    if isinstance(reason, ConnectionResetError):
+        return "connection_reset"
+    if isinstance(reason, OSError):
+        return {
+            errno.ECONNREFUSED: "connection_refused",
+            errno.ETIMEDOUT: "timeout",
+            errno.EHOSTUNREACH: "host_unreachable",
+            errno.ENETUNREACH: "network_unreachable",
+            errno.ECONNRESET: "connection_reset",
+            errno.EPIPE: "connection_broken_pipe",
+        }.get(reason.errno, "os_error")
+    if isinstance(reason, str) and ("timed out" in reason.casefold() or "timeout" in reason.casefold()):
+        return "timeout"
+    return "transport_error"
 
 
 def _is_group(proxy: Any) -> bool:

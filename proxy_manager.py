@@ -777,7 +777,7 @@ class ProxyManager:
             {"controller": self.selection_config}, persist_secret=False
         )
         if endpoint is None:
-            snapshot["controller"] = {"available": False, "detail": detail}
+            snapshot["controller"] = {"available": False, "address": None, "detail": detail}
             return snapshot
         try:
             controller = MihomoController(endpoint)
@@ -790,6 +790,7 @@ class ProxyManager:
             roots, evidence = find_openai_route_roots(proxies, rules, connections)
             snapshot["controller"] = {
                 "available": True,
+                "address": endpoint.url,
                 "source": endpoint.source,
                 "route_groups": roots,
                 "route_evidence": evidence,
@@ -798,6 +799,7 @@ class ProxyManager:
         except Exception as exc:
             snapshot["controller"] = {
                 "available": False,
+                "address": endpoint.url,
                 "source": endpoint.source,
                 "detail": f"{type(exc).__name__}: {exc}",
             }

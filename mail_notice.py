@@ -89,6 +89,84 @@ def address():
     return address_resolution()["address"]
 
 
+def _interpreter_supports_keyring(python):
+    try:
+        result = subprocess.run(
+            [str(python), "-I", "-c",
+             'import gi; gi.require_version("Secret", "1"); from gi.repository import Secret'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=5, check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def mail_runtime_python():
+    """Choose the dedicated interpreter used by every mail credential path."""
+    configured = os.environ.get("CODEX_AGENT_MAIL_PYTHON")
+    config_file = paths.CONFIG / "mail-python"
+    if configured:
+        preferred = configured.strip()
+    else:
+        try:
+            preferred = config_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            preferred = ""
+    candidates = [preferred, sys.executable, "/usr/bin/python3"]
+    seen = set()
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            resolved = str(Path(candidate).expanduser().resolve(strict=True))
+        except OSError:
+            continue
+        if resolved in seen or not os.access(resolved, os.X_OK):
+            continue
+        seen.add(resolved)
+        if _interpreter_supports_keyring(resolved):
+            return resolved
+    return str(Path(sys.executable).resolve())
+
+
+def _credential_status_local():
+    try:
+        return "present" if keyring() else "missing"
+    except Exception as exc:
+        if isinstance(exc, ModuleNotFoundError) and exc.name:
+            return f"unavailable:{type(exc).__name__}:{exc.name}"
+        return f"unavailable:{type(exc).__name__}"
+
+
+def credential_status_snapshot():
+    """Return a keyring lookup result without returning the credential itself."""
+    return {"credential_status": _credential_status_local(),
+            "python": str(Path(sys.executable).resolve())}
+
+
+def _credential_status():
+    selected = mail_runtime_python()
+    if Path(selected).resolve() == Path(sys.executable).resolve():
+        return _credential_status_local(), selected
+    try:
+        result = subprocess.run(
+            [selected, "-I", str(Path(__file__).resolve()), "credential-status"],
+            cwd=str(SOURCE_DIR), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=8, check=False,
+        )
+        value = json.loads(result.stdout) if result.returncode == 0 else {}
+        status = value.get("credential_status")
+        if isinstance(status, str):
+            return status, value.get("python", selected)
+        error_type = "TimeoutExpired" if result.returncode < 0 else "HelperFailed"
+        return f"unavailable:{error_type}", selected
+    except subprocess.TimeoutExpired:
+        return "unavailable:TimeoutExpired", selected
+    except (OSError, ValueError, TypeError):
+        return "unavailable:HelperFailed", selected
+
+
 def keyring(save=False):
     mailbox = address()
     if not mailbox:
@@ -459,7 +537,8 @@ def kick(*, force=False):
             return None
         output = (mailbox / "dispatcher.log").open("a", encoding="utf-8")
         os.chmod(mailbox / "dispatcher.log", 0o600)
-        command = [sys.executable, "-I", str(Path(__file__).resolve()),
+        python = mail_runtime_python()
+        command = [python, "-I", str(Path(__file__).resolve()),
                    "dispatch", str(lock.fileno())]
         if force:
             command.append("--force")
@@ -513,14 +592,12 @@ def status_snapshot(*, check_keyring=False):
             "last_error": notice.get("last_error"),
         })
     credential = "not_checked"
+    credential_python = mail_runtime_python()
     if check_keyring:
         if not resolution["address"]:
             credential = "no_recipient"
         else:
-            try:
-                credential = "present" if keyring() else "missing"
-            except Exception as exc:
-                credential = "unavailable:" + type(exc).__name__
+            credential, credential_python = _credential_status()
     return {
         "recipient_configured": bool(resolution["address"]),
         "recipient_source": resolution["source"],
@@ -528,6 +605,8 @@ def status_snapshot(*, check_keyring=False):
         "recipient_conflict": resolution["conflict"],
         "recipient_priority": "current config directory, then legacy source private-config",
         "credential_status": credential,
+        "credential_python": credential_python,
+        "dispatcher_python": mail_runtime_python(),
         "dispatcher_running": dispatcher_running(),
         "outbox_directory": str(mailbox),
         "counts": counts,
@@ -541,13 +620,16 @@ def summary_for_status():
 
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
-    if not arguments or arguments[0] not in ("setup", "flush", "status", "dispatch"):
+    if not arguments or arguments[0] not in ("setup", "flush", "status", "dispatch", "credential-status"):
         raise SystemExit("usage: mail_notice.py setup|flush [--force]|status [--check-keyring]|dispatch LOCK_FD [--force]")
     action = arguments[0]
     force = "--force" in arguments[1:]
     try:
         if action == "dispatch":
             return dispatch_worker(int(arguments[1]), force=force)
+        if action == "credential-status":
+            print(json.dumps(credential_status_snapshot(), ensure_ascii=False))
+            return 0
         if action == "status":
             print(json.dumps(status_snapshot(check_keyring="--check-keyring" in arguments[1:]),
                              ensure_ascii=False, indent=2))

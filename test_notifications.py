@@ -134,10 +134,12 @@ class NotificationTest(unittest.TestCase):
     def test_detached_dispatcher_retries_after_task_exit_under_singleton_lock(self):
         (self.config_dir / "mail-to").write_text("temporary@example.invalid\n")
         with patch.dict(os.environ, {"CODEX_AGENT_MAIL_DISABLE_DISPATCH": ""}), \
+                patch("mail_notice.mail_runtime_python", return_value="/usr/bin/python3"), \
                 patch("mail_notice.subprocess.Popen") as popen:
             popen.return_value.pid = 4242
             self.assertEqual(mail_notice.kick(), 4242)
             command = popen.call_args.args[0]
+            self.assertEqual(command[0], mail_notice.mail_runtime_python())
             self.assertEqual(command[-2], "dispatch")
             self.assertEqual(len(popen.call_args.kwargs["pass_fds"]), 1)
         with patch("mail_notice.keyring", return_value="mock-secret"), \
@@ -163,6 +165,26 @@ class NotificationTest(unittest.TestCase):
         final = json.loads(notice_path.read_text())
         self.assertEqual(final["status"], "smtp_accepted")
         self.assertEqual(final["attempts"], 2)
+
+    def test_mail_status_and_dispatcher_report_the_same_credential_interpreter(self):
+        helper_output = json.dumps({"credential_status": "present", "python": "/usr/bin/python3"})
+        completed = subprocess.CompletedProcess([], 0, stdout=helper_output, stderr="")
+        with patch("mail_notice.mail_runtime_python", return_value="/usr/bin/python3"), \
+                patch("mail_notice.sys.executable", "/opt/research/bin/python"), \
+                patch("mail_notice.subprocess.run", return_value=completed) as run:
+            status = mail_notice.status_snapshot(check_keyring=True)
+        self.assertEqual(status["credential_status"], "present")
+        self.assertEqual(status["credential_python"], "/usr/bin/python3")
+        self.assertEqual(status["dispatcher_python"], "/usr/bin/python3")
+        self.assertEqual(run.call_args.args[0][0], "/usr/bin/python3")
+
+    def test_missing_keyring_module_status_includes_module_name(self):
+        missing = ModuleNotFoundError("No module named 'gi'", name="gi")
+        with patch("mail_notice.keyring", side_effect=missing):
+            self.assertEqual(
+                mail_notice._credential_status_local(),
+                "unavailable:ModuleNotFoundError:gi",
+            )
 
     def test_notification_retry_has_an_independent_attempt_ceiling(self):
         notice = {"attempts": mail_notice.MAX_SEND_ATTEMPTS - 1,

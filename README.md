@@ -21,7 +21,8 @@ On this machine the default external data root is `/home/ubuntu/zy/codex-agent-d
 Run these commands from a research project directory that contains `task.md`, `train.py`, and `evaluate.py`:
 
 ```bash
-codex-agent doctor                         # read-only installation check
+codex-agent doctor                         # installation check; no research project is assumed
+codex-agent doctor --project "$PWD"        # inspect this project's current task and config
 codex-agent init                           # create task.md if missing
 codex-agent start --project "$PWD" --task task.md
 codex-agent status --project "$PWD"
@@ -33,13 +34,13 @@ codex-agent resume --project "$PWD"
 codex-agent stop --project "$PWD"
 ```
 
-`doctor` checks paths, config parsing, Codex version and the actual supported `exec`/`exec resume` flags. It does not call a model, start training, or change a proxy. `codex-agent doctor --smoke` is a separate, explicit real Codex call and was not run for this change.
+`doctor` checks paths, config parsing, Codex version and the actual supported `exec`/`exec resume` flags. Without `--project`, it does not treat the global config's example `project` value as a current task. With `--project`, it resolves the project's current task pointer and saved task config, then reports its config source, path and model. Current `codex-agent.yaml` options are evaluated using the task's normal auto-reload rules without writing the saved config. `doctor --smoke` requires `--project` and makes one explicit read-only Codex call; ordinary doctor checks do not call a model or start training.
 
 ## FlClash node selection and recovery
 
 The Agent keeps using the configured local mixed proxy at `proxy.url`. Node control uses FlClash's Mihomo external controller only after reading the actual `external-controller` and `secret` fields from FlClash's generated `config.yaml`. It never assumes the mixed proxy port is the controller port. Only numeric loopback HTTP controller addresses are accepted. Controller API requests use a private direct opener, so environment `HTTP_PROXY`/`http_proxy` settings do not route them through another proxy. On first use, the controller secret is copied into `${XDG_CONFIG_HOME:-~/.config}/codex-agent/proxy-controller.secret` with mode `0600`; controller authentication is never logged. An explicit controller can instead be configured with `proxy.controller.url` plus the relative `proxy.controller.secret_file` file in the private config directory.
 
-On the inspected machine FlClash is version `0.8.93` (build `2026052901`). Its inspected generated config has the Mihomo `external-controller` setting at `127.0.0.1:59903`; the other config settings were preserved, and its random secret is stored in the private file above. FlClash is currently stopped, so the running controller API, node discovery, delay checks, and switching have not been verified. Start FlClash and run `codex-agent proxy status` to check the live controller and see the current route. The Agent reads the address FlClash actually saved. It discovers the groups used by matching OpenAI/ChatGPT rules or live connection chains, actively refreshes delay for Japan/Singapore leaves, tries them in measured order, and checks HTTPS/TLS to `proxy.probe_url` after each switch. This HTTP/TLS probe does not prove that Codex streaming or WebSocket requests work.
+The current generated FlClash config on this machine has an empty `external-controller` field. FlClashCore owns the configured mixed proxy listener, but the controller API is disabled; its mixed proxy address is not a controller address. Status checks report this directly and never guess a controller port. Enabling controller access through FlClash and restarting/reloading its core requires a separate operational decision because the existing proxy is active. The Agent reads the exact saved endpoint and secret when configured, and controller requests use a private direct opener. It discovers the groups used by matching OpenAI/ChatGPT rules or live connection chains, actively refreshes delay for Japan/Singapore leaves, tries them in measured order, and checks HTTPS/TLS to `proxy.probe_url` after each switch. This HTTP/TLS probe does not prove that Codex streaming or WebSocket requests work.
 
 `proxy.controller` defaults bound per-node delay timeout to 2500 ms, concurrency to 4, the delay phase to 15 seconds, and the whole selection to 40 seconds. `proxy.network_recovery` defaults to five explicit transport failures in 45 seconds before ending the current Codex process group and asking the proxy manager to select again. Silence alone does not trigger termination. Call deadlines, quota, auth, invalid schema, user stop, external SIGKILL and cgroup OOM are recorded separately. Retries resume the saved Codex session and use the existing bounded `proxy.retry_seconds`/`proxy.retry_cap` settings; no research experiment is dispatched during network retry.
 
@@ -51,7 +52,7 @@ codex-agent doctor             # controller-independent checks and mail setup/qu
 codex-agent mail-status        # address source, keyring status and durable outbox statuses
 ```
 
-`codex-agent mail-retry` requests a real SMTP retry for pending notices. `codex-agent mail-setup` checks the existing local Secret Service entry first and prompts only if no saved SMTP credential exists. The `mail-to` file in the current private config directory takes precedence over the legacy source `private-config/mail-to`; a conflict is reported by status/doctor. A detached singleton dispatcher continues due retries after the scheduler exits. It stops after eight attempts or 24 hours per notice, and after 32 attempts or 24 hours per dispatcher process. Missing address and credential states are persisted without a busy loop. An `smtp_accepted` notice means the SMTP server accepted the message, not that the recipient mailbox delivered it.
+`codex-agent mail-retry` requests a real SMTP retry for pending notices. `codex-agent mail-setup` checks the existing local Secret Service entry first and prompts only if no saved SMTP credential exists. Mail CLI and its detached dispatcher share the interpreter named in the private `mail-python` file (or `CODEX_AGENT_MAIL_PYTHON`); the selection requires `gi` and the Secret typelib and does not change the Agent or research Conda interpreter. The `mail-to` file in the current private config directory takes precedence over the legacy source `private-config/mail-to`; a conflict is reported by status/doctor. A detached singleton dispatcher continues due retries after the scheduler exits. It stops after eight attempts or 24 hours per notice, and after 32 attempts or 24 hours per dispatcher process. Missing address and credential states are persisted without a busy loop. An `smtp_accepted` notice means the SMTP server accepted the message, not that the recipient mailbox delivered it.
 
 ## Data layout
 

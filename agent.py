@@ -744,6 +744,7 @@ def main():
         help="只读检查本机安装、路径和 Codex 参数；自修复目前只生成候选补丁",
         description="维护会话当前只会保存并验证候选补丁，不会自动部署修复。",
     )
+    doctor.add_argument("--project", type=Path, help="检查科研项目的当前任务、持久配置和项目选项")
     doctor.add_argument("--smoke", action="store_true", help="显式执行一次真实 Codex 只读调用，使用生产 schema 和调用参数")
     for action in ("start", "status", "logs", "stop", "resume", "list", "init"):
         command = commands.add_parser(action)
@@ -776,9 +777,10 @@ def main():
     if args.action in ("mail-setup", "mail-retry", "mail-status"):
         action = {"mail-setup": "setup", "mail-retry": "flush --force",
                   "mail-status": "status --check-keyring"}[args.action]
+        python = lab.mail_notice.mail_runtime_python()
         os.execv(
-            sys.executable,
-            [sys.executable, "-I", str(lab.HERE / "mail_notice.py"), *action.split()],
+            python,
+            [python, "-I", str(lab.HERE / "mail_notice.py"), *action.split()],
         )
     if args.action in ("start", "resume"):
         lab.mail_notice.kick()
@@ -799,9 +801,9 @@ def main():
         experiments_command(args.experiment_action, args.identifiers)
         return
     if args.action == "doctor":
-        result = doctor_tools.inspect(smoke=args.smoke)
+        result = doctor_tools.inspect(smoke=args.smoke, project=args.project)
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        return
+        return 0 if result["ok"] else 1
     if args.action == "migrate":
         project_map = None
         if args.project_map:
@@ -900,7 +902,7 @@ if __name__ == "__main__":
         if sys.argv[1:2] == ["_after_stop"]:
             after_stop(Path(sys.argv[2]), sys.argv[3])
         else:
-            main()
+            sys.exit(main())
     except (ValueError, OSError, KeyError, ProxyError) as exc:
         sys.exit(f"codex-agent: {exc}")
     except KeyboardInterrupt:

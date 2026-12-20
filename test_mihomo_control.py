@@ -1,5 +1,7 @@
 import json
 import os
+import socket
+from urllib.error import HTTPError, URLError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import tempfile
@@ -299,6 +301,48 @@ class MihomoControlTests(unittest.TestCase):
         controller = mihomo_control.MihomoController(endpoint, timeout=0.05)
         with self.assertRaises(mihomo_control.ControllerError):
             controller.delay("日本JP-HY2", "https://chatgpt.com/", 100)
+
+    def test_controller_transport_errors_keep_safe_underlying_categories(self):
+        class BrokenOpener:
+            def __init__(self, failure):
+                self.failure = failure
+
+            def open(self, *_args, **_kwargs):
+                raise self.failure
+
+        endpoint = mihomo_control.ControllerConfig(
+            "http://127.0.0.1:59903", "stub-secret", "test", Path("/tmp/unused")
+        )
+        cases = [
+            (URLError(ConnectionRefusedError(111, "secret-looking detail")), "connection_refused"),
+            (URLError(socket.timeout("secret-looking detail")), "timeout"),
+            (URLError(socket.gaierror(-2, "secret-looking detail")), "dns"),
+        ]
+        for failure, category in cases:
+            controller = mihomo_control.MihomoController(endpoint)
+            controller.opener = BrokenOpener(failure)
+            with self.assertRaisesRegex(mihomo_control.ControllerError, category) as raised:
+                controller.proxies()
+            self.assertNotIn("secret-looking detail", str(raised.exception))
+        controller = mihomo_control.MihomoController(endpoint)
+        controller.opener = BrokenOpener(HTTPError(endpoint.url + "/proxies", 401, "denied", {}, None))
+        with self.assertRaisesRegex(mihomo_control.ControllerError, "HTTP 401"):
+            controller.proxies()
+
+    def test_read_only_controller_discovery_does_not_rewrite_private_secret_permissions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            private = base / "private"
+            private.mkdir(mode=0o700)
+            secret = private / "controller-secret"
+            secret.write_text("test-secret")
+            secret.chmod(0o644)
+            endpoint, detail = mihomo_control.resolve_controller(
+                {"controller": {"url": "http://127.0.0.1:59903", "secret_file": secret.name}},
+                persist_secret=False, config_dir=private,
+            )
+            self.assertIsNotNone(endpoint, detail)
+            self.assertEqual(secret.stat().st_mode & 0o777, 0o644)
 
     def test_candidate_delay_timeout_is_logged_and_excluded(self):
         stub = HttpStub(delay_sleep=0.25)
