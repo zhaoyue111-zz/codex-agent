@@ -167,6 +167,30 @@ class ResearchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             r.cache_acquire(self.root, dep, "bad", self.spec)
 
+    def test_shared_cache_producer_binding(self):
+        cache = self.root / "shared-cache"
+        cache.write_text("frozen evidence")
+        dep = dict(path=str(cache), sha256=r.filehash(cache),
+                   checkpoint_hash="init", dataset_split_hash="split",
+                   method_config_hash="producer-config")
+        with self.assertRaises(ValueError):
+            r.validate_cache_dependency(dep, self.spec)
+        manifest = self.root / "binding.json"
+        manifest.write_text(json.dumps({"dependencies": [dep]}))
+        self.spec["params"]["cache_binding_manifest"] = {
+            "path": str(manifest), "sha256": r.filehash(manifest)}
+        r.validate_cache_dependency(dep, self.spec)
+        for field in ("checkpoint_hash", "dataset_split_hash", "method_config_hash", "sha256", "path"):
+            altered = dict(dep, **{field: "wrong"})
+            with self.assertRaises(ValueError):
+                r.validate_cache_dependency(altered, self.spec)
+        cache.write_text("corrupt")
+        with self.assertRaises(ValueError):
+            r.validate_cache_dependency(dep, self.spec)
+        manifest.write_text("{}")
+        with self.assertRaises(ValueError):
+            r.validate_cache_dependency(dep, self.spec)
+
     def test_disk_pause(self):
         with patch("research.shutil.disk_usage") as usage:
             usage.return_value.free = 0

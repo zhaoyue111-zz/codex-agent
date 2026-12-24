@@ -287,6 +287,78 @@ class FocusedRegressionTests(unittest.TestCase):
         self.assertIn(Path(job["output_directory"]).relative_to(root).as_posix(), readme)
         self.assertIn(Path(job["artifact_directory"]).relative_to(root).as_posix(), readme)
 
+    def test_export_accepts_nested_finite_metrics_and_checkpoint_record_lists(self):
+        root, _ = self.new_run("checkpoint-list-export")
+        output = root / "experiments" / "g0" / "attempt-001"
+        output.mkdir(parents=True)
+        artifact = root / "artifacts" / "g0"
+        best = output / "best.ckpt"
+        latest = output / "latest.ckpt"
+        best.write_bytes(b"best-state")
+        latest.write_bytes(b"latest-state")
+        best_hash = research.filehash(best)
+        latest_hash = research.filehash(latest)
+        (output / "analysis.json").write_text(json.dumps({
+            "actual_config": {"seed": 42},
+            "checkpoints": [
+                {"iteration": 0, "metric": 0.34, "path": str(best), "sha256": best_hash},
+                {"iteration": 180, "metric": 0.21, "path": str(latest), "sha256": latest_hash},
+            ],
+        }))
+        (output / "validation.json").write_text(json.dumps({
+            "metric": "Dice", "split": "Validation44", "best_iteration": 0,
+            "best_validation_dice": 0.34,
+            "summary": {"mean_dice": 0.34, "hd95": None},
+            "nonfinite_summary_fields": ["hd95"],
+        }))
+        spec = self.spec("G0", "single-dice", "G0 seed42", seed=42)
+        research.export(output, artifact, spec, "revision")
+        exported = research.read(artifact / "validation.json")
+        self.assertEqual(exported["mean_dice"], 0.34)
+        self.assertEqual(exported["best_iteration"], 0)
+        self.assertNotIn("hd95", exported)
+        locations = research.read(artifact / "weight_locations.json")
+        self.assertEqual(locations["best"]["sha256"], best_hash)
+        self.assertEqual(locations["latest"]["sha256"], latest_hash)
+        review = {"data": {"checkpoints": [
+            {"path": str(best), "sha256": best_hash},
+            {"path": str(latest), "sha256": latest_hash},
+        ]}}
+        self.assertEqual(research._best_checkpoint_hash(review), best_hash)
+
+    def test_research_report_accepts_checkpoint_record_lists(self):
+        root, config = self.new_run("checkpoint-list-report")
+        review = {
+            "facts": [], "evidence": "analysis.json",
+            "summary": {"curve_complete": True, "best_at_initialization": True},
+            "data": {
+                "curve": [{"step": 0, "Dice": 0.34}],
+                "checkpoints": [
+                    {"iteration": 0, "path": "/run/best.ckpt", "sha256": "same-best"},
+                    {"iteration": 1, "path": "/run/latest.ckpt", "sha256": "latest"},
+                ],
+            },
+        }
+        registry = {}
+        for experiment_id in ("G0_seed42", "G0_seed43"):
+            artifact_directory = root / "artifacts" / experiment_id
+            artifact_directory.mkdir(parents=True)
+            (artifact_directory / "export_manifest.json").write_text("{}\n")
+            registry[experiment_id] = {
+                "experiment_id": experiment_id, "status": "succeeded",
+                "hypothesis_id": "H0",
+                "initialization_hash": "same-best", "attempts": [
+                    {"attempt": 1, "status": "succeeded",
+                     "artifact_directory": str(artifact_directory),
+                     "result": {"research_review": review}}
+                ],
+            }
+        research.write(paths.internal_path(root, "experiment_registry.json"), registry)
+        research.report(root, config)
+        report_text = paths.internal_path(root, "research_report.md").read_text()
+        self.assertIn("All best checkpoint hashes are identical: same-best", report_text)
+        self.assertIn("All successful experiments selected their initialization checkpoint as best", report_text)
+
     def test_recursive_response_schema_closes_every_object(self):
         schema = research.read(lab.HERE / "schema.json")
         stack = [("$", schema)]

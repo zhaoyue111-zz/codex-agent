@@ -1,0 +1,761 @@
+diff --git a/README.md b/README.md
+index 5d538bd..6d2db63 100644
+--- a/README.md
++++ b/README.md
+@@ -54,6 +54,46 @@ codex-agent mail-status        # address source, keyring status and durable outb
+
+ `codex-agent mail-retry` requests a real SMTP retry for pending notices. `codex-agent mail-setup` checks the existing local Secret Service entry first and prompts only if no saved SMTP credential exists. Mail CLI and its detached dispatcher share the interpreter named in the private `mail-python` file (or `CODEX_AGENT_MAIL_PYTHON`); the selection requires `gi` and the Secret typelib and does not change the Agent or research Conda interpreter. The `mail-to` file in the current private config directory takes precedence over the legacy source `private-config/mail-to`; a conflict is reported by status/doctor. A detached singleton dispatcher continues due retries after the scheduler exits. It stops after eight attempts or 24 hours per notice, and after 32 attempts or 24 hours per dispatcher process. Missing address and credential states are persisted without a busy loop. An `smtp_accepted` notice means the SMTP server accepted the message, not that the recipient mailbox delivered it.
+
++### Non-running and stalled task notices
++
++A terminal `paused` or `done` state is enqueued by the scheduler and independently reconciled by the supervisor even if the exit callback never completes. A timed quota/network wait sends one notice with the next retry time; unexpected scheduler loss, orphan workers, bounded recovery, maintenance, and a live scheduler without a worker for five minutes send deduplicated health alerts. Healthy running Codex/training/evaluation is not a stall merely because output is quiet. Explicitly resuming a paused task creates a new notification episode and refreshes the finite structured-response repair budget while preserving the last validation feedback. The fallback model is also eligible during response repair.
++
++```bash
++codex-agent watchdog --project "$PWD" # backfill a missing terminal/wait notice without resuming
++codex-agent watchdog --all            # check each project's current run only
++codex-agent mail-status
++```
++
++If both scheduler and supervisor are killed, install an independent user timer (no model requests, training, restart, or direct SMTP on the timer stack). Use the actual path returned by `command -v codex-agent`. Example service and timer files:
++
++```ini
++# ~/.config/systemd/user/codex-agent-watchdog.service
++[Unit]
++Description=Codex Agent notification watchdog
++[Service]
++Type=oneshot
++ExecStart=/absolute/path/to/codex-agent watchdog --all
++```
++
++```ini
++# ~/.config/systemd/user/codex-agent-watchdog.timer
++[Unit]
++Description=Check Codex Agent tasks every two minutes
++[Timer]
++OnBootSec=2min
++OnUnitActiveSec=2min
++[Install]
++WantedBy=timers.target
++```
++
++```bash
++systemctl --user daemon-reload
++systemctl --user enable --now codex-agent-watchdog.timer
++```
++
++The timer cannot send while the entire computer, network or user session is unavailable; the persistent outbox retries when the host and credentials are accessible. For a headless session, use a user service manager that remains active after logout (if your host policy allows it). No automatic installation of the timer is performed.
++
++
+ ## Data layout
+
+ New runs follow this shape. The full project, code, and experiment identity hashes remain in metadata; directory names are readable labels.
+diff --git a/agent.py b/agent.py
+index c3c4628..91d784c 100644
+--- a/agent.py
++++ b/agent.py
+@@ -548,7 +548,7 @@ def logs(
+         body = str(record.get("body", ""))
+         if category == "scheduler":
+             return record.get("level") == "error" or bool(__import__("re").search(
+-                r"phase=|进程=已结束|Codex exit=|exception|恢复|recovery|paused|done|failed|错误|异常",
++                r"phase=|进程=已结束|Codex exit=|exception|恢复|recovery|paused|done|failed|错误|异常|notification|invalid model output",
+                 body, __import__("re").I,
+             ))
+         if category in ("train", "evaluate", "worker"):
+@@ -725,6 +725,10 @@ def main():
+     )
+     commands.add_parser("mail-retry", help="补发未发送的任务通知")
+     commands.add_parser("mail-status", help="查看收件配置、密钥环状态和持久通知队列")
++    watchdog = commands.add_parser("watchdog", help="核对当前任务的停滞/暂停通知，不启动实验")
++    watchdog_scope = watchdog.add_mutually_exclusive_group()
++    watchdog_scope.add_argument("--project", type=Path, default=Path.cwd())
++    watchdog_scope.add_argument("--all", action="store_true", help="检查所有项目的当前任务（适用独立定时器）")
+     proxy = commands.add_parser("proxy", help="管理本机共享代理的人工占用")
+     proxy.add_argument("proxy_action", choices=("keep-on", "auto", "status"))
+     storage_parser = commands.add_parser("storage", help="审计及安全清理 Agent 存储")
+@@ -782,6 +786,35 @@ def main():
+             python,
+             [python, "-I", str(lab.HERE / "mail_notice.py"), *action.split()],
+         )
++    if args.action == "watchdog":
++        import supervisor
++        roots = []
++        if args.all:
++            # Only current runs, never bulk notify obsolete experiment history.
++            for directory in STORE.iterdir() if STORE.is_dir() else []:
++                if directory.is_dir() and not directory.is_symlink():
++                    try:
++                        root = current(directory)
++                    except (OSError, ValueError, TypeError, KeyError):
++                        continue
++                    if root and Path(root).resolve().is_relative_to(directory.resolve()):
++                        roots.append(root)
++        else:
++            root = current(location(args.project.resolve()))
++            if root is None:
++                parser.error("该项目尚无任务")
++            roots.append(root)
++        for root in roots:
++            try:
++                result = supervisor.watchdog_check(root)
++            except (OSError, ValueError, TypeError) as exc:
++                result = "watchdog_check_failed:" + type(exc).__name__
++            print(str(root), result)
++        # If a detached dispatcher died, an independent timer also revives
++        # any due durable outbox, even when the current task already notified.
++        if lab.mail_notice._pending_retry_deadline() is not None:
++            lab.mail_notice.kick()
++        return
+     if args.action in ("start", "resume"):
+         lab.mail_notice.kick()
+     if args.action == "proxy":
+diff --git a/lab.py b/lab.py
+index b2bcc9d..42b92cc 100644
+--- a/lab.py
++++ b/lab.py
+@@ -17,6 +17,7 @@ import subprocess
+ import sys
+ import tempfile
+ import time
++import uuid
+ import traceback
+ import mail_notice
+ import research
+@@ -314,9 +315,12 @@ def _process_event_line(folder, line, events, session, metadata, errors, monitor
+ def selected_model(config, state):
+     failed = state["history"] and any("error" in job for job in state["history"][-1])
+     if (
+-        failed
+-        and config.get("fallback_model")
+-        and state["repairs"] >= config.get("fallback_after_repairs", 1)
++        config.get("fallback_model")
++        and (
++            (failed and state["repairs"] >= config.get("fallback_after_repairs", 1))
++            or (state.get("response_repairs", 0) > 0
++                and state["response_repairs"] >= config.get("fallback_after_repairs", 1))
++        )
+     ):
+         return config["fallback_model"]
+     return config.get("model")
+@@ -1122,7 +1126,7 @@ from lab_stop import EarlyStop；实例 stop=EarlyStop()；每轮若 stop.update
+ 每项 job 必须是结构化对象，包含 method、variant、seed、hypothesis_id、params、dataset_split_hash、initialization_hash、cache_dependencies；同时返回 supplemental、analyzer、domain_analyzer、display_name，未使用时填 null。params 字段按严格 schema 填入一个 JSON 字符串，内容是参数对象；调度器会校验并还原为对象。job 本身不得编码成字符串。实验身份由 Agent 根据不可变字段生成，不得填写 experiment_id、attempt 或结果。
+ cache_dependencies 必须是对象数组；每个对象必须包含 checkpoint_hash、dataset_split_hash、method_config_hash、sha256、path 五个字段。没有依赖时填写空数组 []。
+ 补充实验须包含 supplemental 对象：question、observations、hypothesis、variables、control、criterion、budget、completion_impact、round、selection_split=validation。
+-Research 完成取决于完成合同，不取决于任意指标目标。负结果合法；先诊断共同异常，证据不足时规划有限补充实验。hypotheses.json、completion_evidence.json、public_artifacts.json 的值须为对应 JSON 对象的 JSON 字符串；调度器会统一校验并还原。
++Research 完成取决于完成合同，不取决于任意指标目标。负结果合法；先诊断共同异常，证据不足时规划有限补充实验。hypotheses.json、completion_evidence.json、public_artifacts.json 的值须为对应 JSON 对象的 JSON 字符串；调度器会统一校验并还原。hypotheses.json 必须以假设 ID 为顶层键（例如 H1 对应 status 和 evidence 字段），不要再包 schema 或 hypotheses；状态仅允许 unverified/supported/not_supported/inconclusive，未验证证据可用空数组，本轮无须更新时直接 null。
+ 实验代码只读，所有配置和输出位于 LAB_DIR。research_updates 的所有 schema 字段都必须返回；本轮不更新的字段设为 null，调度器忽略 null 并负责写入其余更新；不得伪造完成。只有确认报告为聚合内容且不含敏感信息后，才在 public_artifacts.json 中逐项声明 aggregate_only=true、contains_sensitive_data=false。
+ 返回 analysis 中文分析与方案；jobs 为最多 slots 个不同参数组的结构化对象；无参数时 params 使用 JSON 字符串 "{{}}"；空数组表示结束。
+ 校验反馈、调度状态和证据摘要由调度器统一追加，并计入最终提示预算。"""
+@@ -2004,20 +2008,29 @@ def phase_gate(phase):
+         yield gate
+
+
+-def notify(root, config, state):
+-    event_type = "failed" if state.get("phase") == "failed" else "terminal"
++def notify(root, config, state, event_type=None):
++    event_type = event_type or ("failed" if state.get("phase") == "failed" else "terminal")
++    # A missing/malformed experiment metric must not suppress a failure notice.
++    try:
++        winner = best(state, config)
++    except (KeyError, TypeError, ValueError):
++        winner = None
+     notice = mail_notice.notify_terminal(
+-        root, config, state, best(state, config), event_type=event_type
++        root, config, state, winner, event_type=event_type
+     )
+-    status = "queued" if notice else "enqueue_failed"
++    status = "enqueue_failed"
++    if notice:
++        try:
++            status = read(notice).get("status", "queued")
++        except (OSError, ValueError, TypeError, AttributeError):
++            status = "queued"
+     resolution = mail_notice.address_resolution()
+-    if not resolution["address"]:
+-        status = "notification_not_configured"
+     log_event(
+         root,
+         f"notification event={event_type} status={status} "
+         f"recipient_source={resolution.get('source') or 'none'}",
+     )
++    return notice
+
+
+ @contextmanager
+@@ -2028,7 +2041,7 @@ def on_exit(root, config, state):
+         notify(root, config, dict(state, phase="failed", reason="exception"))
+         raise
+     else:
+-        if state["phase"] in ("paused", "done"):
++        if state["phase"] in ("paused", "done", "failed"):
+             notify(root, config, state)
+
+
+@@ -2131,6 +2144,7 @@ def _run_scheduler(root, resume, inherited=None):
+             )
+             write(paths.internal_path(root, "state.json"), state)
+             log_event(root, f"Codex capability check failed: {exc}")
++            notify(root, config, state)
+             return
+         try:
+             # Reconcile leases and owner identity left by SIGKILL or machine restart.
+@@ -2150,6 +2164,18 @@ def _run_scheduler(root, resume, inherited=None):
+             state.update(phase="paused", reason="proxy_recovery_error", pause_detail=str(exc))
+             write(paths.internal_path(root, "state.json"), state)
+             log_event(root, f"proxy recovery failed: {type(exc).__name__}: {exc}")
++            notify(root, config, state)
++
++
++def reset_paused_for_resume(state):
++    """Re-arm one explicitly resumed pause; keep feedback and experiment history."""
++    if state.get("phase") != "paused":
++        return False
++    state["notification_cycle"] = uuid.uuid4().hex
++    if state.get("reason") == "invalid_response_exhausted":
++        state["response_repairs"] = 0
++    state.update(phase="waiting", retries=0)
++    return True
+
+
+ def schedule(root, resume, inherited, config, state):
+@@ -2166,8 +2192,8 @@ def schedule(root, resume, inherited, config, state):
+     if resume:
+         if inherited is None:
+             stop.unlink(missing_ok=True)
+-        if state["phase"] == "paused":
+-            state.update(phase="waiting", retries=0)
++        # Automatic supervisor restart restores a non-paused recovery phase.
++        reset_paused_for_resume(state)
+     while True:
+         write(paths.internal_path(root, "state.json"), state)
+         report(root, state, config)
+@@ -2189,6 +2215,9 @@ def schedule(root, resume, inherited, config, state):
+             print(phase, state.get("reason", ""), flush=True)
+             return
+         if phase in ("ready", "waiting"):
++            # Notify once on genuine timed backoff, not the transient resume state.
++            if phase == "waiting" and state.get("retry_at", 0) > time.time():
++                notify(root, config, state, event_type="waiting")
+             while time.time() < state.get("retry_at", 0):
+                 if stop.exists():
+                     state.update(phase="paused", reason="interrupted", pause_detail="user stop requested during retry wait")
+diff --git a/mail_notice.py b/mail_notice.py
+index 7b0b940..b74a664 100644
+--- a/mail_notice.py
++++ b/mail_notice.py
+@@ -231,10 +231,26 @@ def summary(config, state, winner):
+         "completion_incomplete": "任务交付项未完成",
+         "invalid_response_exhausted": "模型回复校验重试用尽",
+         "exception": "调度器异常",
++        "scheduler_process_lost": "调度器进程失活",
++        "scheduler_idle": "调度器长期无有效工作进程",
++        "scheduler_orphan_worker": "调度器已退出，遗留工作进程仍运行",
++        "supervisor_lost": "监督器进程失活",
++        "scheduler_recovery": "调度器异常，正在尝试恢复",
++        "scheduler_maintenance": "调度器异常，正在尝试维护修复",
++        "supervisor_exception": "监督器异常",
++        "scheduler_interrupted": "调度器被中断",
++        "agent_configuration_error": "Codex 请求配置不兼容",
++        "codex_incompatible": "Codex 版本或参数不兼容",
++        "proxy_recovery_error": "代理恢复失败",
++        "dispatch_io_error": "实验派发存储错误",
++        "context_budget_insufficient": "上下文预算不足",
++        "supervisor_unknown_phase": "未知调度阶段",
+     }
+     reason = state.get("reason", "")
+     phase = state.get("phase", "failed")
+     outcome = (
++        "等待自动恢复" if phase == "waiting" else
++        "异常，需要关注" if phase == "alert" else
+         "成功"
+         if reason == "target"
+         else (
+@@ -243,11 +259,15 @@ def summary(config, state, winner):
+             else "失败"
+         )
+     )
+-    cause = reasons.get(reason, "请查看本地日志")
++    cause = ("网络异常，等待重试" if phase == "waiting" and reason == "network"
++             else reasons.get(reason, "请查看本地日志"))
+     name = Path(config.get("project", "unknown")).name.replace("\n", " ").replace("\r", " ")[:72]
+     lines = [
+         f"{name}：{outcome}，{cause}。第 {state.get('round', 0)} 轮，共 {state.get('searches', 0)} 组。"
+     ]
++    retry_at = state.get("retry_at")
++    if phase == "waiting" and isinstance(retry_at, (float, int)):
++        lines.append("预计下次重试：" + datetime.fromtimestamp(retry_at).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"))
+     if winner:
+         metric = config.get("metric", "metric")
+         value = (winner.get("validation") or {}).get(metric)
+@@ -278,6 +298,13 @@ def _event_id(root, state, event_type):
+         "folders": state.get("folders", []),
+         "fingerprint": (state.get("scheduler_fault") or {}).get("fingerprint"),
+     }
++    # The same terminal state observed by scheduler and supervisor is one event.
++    # A later explicit resume constitutes a new episode. Older persisted notices
++    # retain their original identity when no cycle was assigned.
++    if state.get("notification_cycle"):
++        identity["cycle"] = state["notification_cycle"]
++    if state.get("phase") in ("waiting", "alert"):
++        identity["episode"] = state.get("notice_episode", state.get("retry_at"))
+     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+@@ -304,15 +331,24 @@ def enqueue(root, config, state, winner=None, *, event_type="terminal"):
+         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+     )
+     path = mailbox / (notice["id"] + ".json")
+-    if not path.exists():
+-        _write_json(path, notice)
++    # Multiple observers may report the same state concurrently. Serialize
++    # creation separately from the SMTP worker lock; never replace sent state.
++    with (mailbox / "enqueue.lock").open("a") as lock:
++        os.chmod(mailbox / "enqueue.lock", 0o600)
++        fcntl.flock(lock, fcntl.LOCK_EX)
++        if not path.exists():
++            _write_json(path, notice)
+     return path
+
+
+ def notify_terminal(root, config, state, winner=None, *, event_type="terminal"):
+     try:
+         path = enqueue(root, config, state, winner, event_type=event_type)
+-        kick()
++        # A periodic watchdog can reconcile an already accepted terminal event
++        # without spawning a useless dispatcher or resending the message.
++        current = json.loads(path.read_text(encoding="utf-8"))
++        if current.get("status") not in ("smtp_accepted", "retry_exhausted"):
++            kick()
+         return path
+     except Exception as exc:
+         try:
+@@ -587,6 +623,9 @@ def status_snapshot(*, check_keyring=False):
+             "id": notice.get("id", path.stem),
+             "status": status,
+             "reason": notice.get("reason"),
++            "phase": notice.get("phase"),
++            "event_type": notice.get("event_type"),
++            "created_at": notice.get("created_at"),
+             "attempts": notice.get("attempts", 0),
+             "next_attempt_at": notice.get("next_attempt_at"),
+             "last_error": notice.get("last_error"),
+diff --git a/supervisor.py b/supervisor.py
+index e2f2c03..aeb7010 100644
+--- a/supervisor.py
++++ b/supervisor.py
+@@ -19,6 +19,8 @@ import lab
+ import mail_notice
+ import paths
+
++IDLE_NOTICE_SECONDS = 300
++
+
+ def _read(path, default=None):
+     try:
+@@ -97,25 +99,33 @@ def _fingerprint(state):
+     return hashlib.sha256(value.encode()).hexdigest()
+
+
++def _notify(root, state, config=None, event_type="terminal"):
++    """Idempotent scheduler-independent notification; never runs SMTP inline."""
++    if config is None:
++        config = _read(paths.internal_path(root, "config.json"), {}) or {}
++    try:
++        return lab.notify(root, config, state, event_type=event_type)
++    except Exception as exc:
++        # A failure in diagnostics/logging cannot stop recovery.
++        try:
++            lab.log_event(root, f"notification enqueue error: {type(exc).__name__}")
++        except OSError:
++            pass
++        return None
++
++
++def _alert(root, state, reason, detail, *, config=None, episode=None):
++    return _notify(root, dict(state, phase="alert", reason=reason,
++                              pause_detail=detail, notice_episode=episode),
++                   config, "health_alert")
++
++
+ def _pause(root, state, reason, detail):
+     state.update(phase="paused", reason=reason, pause_detail=detail)
+     state.pop("recovery_phase", None)
+     lab.write(paths.internal_path(root, "state.json"), state)
+     lab.log_event(root, f"supervisor paused: {reason}: {detail}")
+-    try:
+-        config = _read(paths.internal_path(root, "config.json"), {}) or {}
+-        mail_notice.notify_terminal(
+-            root, config, state, event_type="supervisor_pause"
+-        )
+-        resolution = mail_notice.address_resolution()
+-        lab.log_event(
+-            root,
+-            "notification event=supervisor_pause status="
+-            + ("queued" if resolution.get("address") else "notification_not_configured")
+-            + " recipient_source=" + (resolution.get("source") or "none"),
+-        )
+-    except Exception as exc:
+-        lab.log_event(root, f"notification enqueue error: {type(exc).__name__}")
++    _notify(root, state, event_type="supervisor_pause")
+
+
+ def _fault_class(state, root):
+@@ -144,6 +154,9 @@ def _fault_class(state, root):
+ def _maintenance(root, state, fingerprint, budget):
+     fault = state.get("scheduler_fault") or {}
+     fault = dict(fault, fingerprint=fingerprint)
++    _alert(root, state, "scheduler_maintenance",
++           "scheduler fault; running bounded maintenance (no automatic deployment)",
++           episode=fingerprint)
+     try:
+         import maintenance
+         result = maintenance.run_repair(root, fault)
+@@ -157,6 +170,10 @@ def _maintenance(root, state, fingerprint, budget):
+         _pause(root, state, "maintenance_budget_exhausted", f"independent maintenance budget {budget} exhausted")
+     elif result.get("status") not in ("candidate_ready", "validation_failed"):
+         _pause(root, state, "maintenance_failed", json.dumps(result, ensure_ascii=False))
++    else:
++        saved = _read(paths.internal_path(root, "state.json"), state)
++        if saved.get("phase") in ("paused", "done", "failed"):
++            _notify(root, saved)
+     return result
+
+
+@@ -221,6 +238,11 @@ def supervise(root, poll_seconds=1.0):
+             return
+         try:
+             return _supervise_under_guard(root, poll_seconds)
++        except Exception as exc:
++            state = _read(paths.internal_path(root, "state.json"), {}) or {}
++            _alert(root, state, "supervisor_exception",
++                   f"supervisor exited: {type(exc).__name__}; see supervisor.stderr.log")
++            raise
+         finally:
+             fcntl.flock(migration_guard, fcntl.LOCK_UN)
+
+@@ -236,19 +258,74 @@ def _supervise_under_guard(root, poll_seconds=1.0):
+         lab.write(paths.internal_path(root, "supervisor.pid.json"), os.getpid())
+         state_file = paths.internal_path(root, "supervisor-state.json")
+         ledger = _read(state_file, {"restart_count": 0, "fingerprints": []})
++        idle_since = None
++        idle_key = None
++        notified = set()
++
++        def once(state, reason, detail, episode=None):
++            key = (state.get("notification_cycle"), state.get("round"),
++                   reason, str(episode))
++            if key not in notified:
++                if _alert(root, state, reason, detail, episode=episode):
++                    notified.add(key)
++
+         while True:
+-            if paths.internal_path(root, "STOP").exists():
+-                return
+             state = _read(paths.internal_path(root, "state.json"), {}) or {}
+-            if state.get("phase") in ("paused", "done"):
++            phase = state.get("phase")
++            running = lab.running(root)
++            # The scheduler writes terminal state before its own exit callback.
++            # Reconcile the durable outbox even if the exit callback hangs.
++            # Same event identity: no double mail, no silent fast exit.
++            if phase in ("paused", "done", "failed"):
++                key = ("terminal", mail_notice._event_id(root, state, "terminal"))
++                if key not in notified:
++                    if _notify(root, state):
++                        notified.add(key)
++                if running:
++                    # A resume may be acquiring the lock while the previous
++                    # terminal state is still present. Re-read rather than
++                    # abandoning supervision of that new episode.
++                    time.sleep(poll_seconds)
++                    continue
+                 return
+-            if lab.running(root):
++            if paths.internal_path(root, "STOP").exists():
++                if running:
++                    time.sleep(poll_seconds)
++                    continue
++                if not _active_worker(root, state):
++                    _pause(root, state, "interrupted", "user stop requested; scheduler no longer running")
++                else:
++                    _alert(root, state, "scheduler_orphan_worker",
++                           "stop requested but worker still active; no duplicate worker started")
++                return
++            if running:
++                retry_at = state.get("retry_at")
++                if phase == "waiting" and isinstance(retry_at, (int, float)) and retry_at > time.time():
++                    key = (state.get("notification_cycle"), state.get("round"),
++                           "waiting", retry_at)
++                    if key not in notified:
++                        if _notify(root, state, event_type="waiting"):
++                            notified.add(key)
++                    idle_since = idle_key = None
++                elif phase in ("ready", "waiting", "model", "batch") and not _active_worker(root, state):
++                    current_key = (phase, state.get("round"), tuple(state.get("folders") or []))
++                    if current_key != idle_key:
++                        idle_key, idle_since = current_key, time.monotonic()
++                    elif time.monotonic() - idle_since >= IDLE_NOTICE_SECONDS:
++                        once(state, "scheduler_idle",
++                             f"{phase}: scheduler is alive but no worker started for {IDLE_NOTICE_SECONDS}s; inspect scheduler.log",
++                             current_key)
++                else:
++                    idle_since = idle_key = None
+                 time.sleep(poll_seconds)
+                 continue
+-            if state.get("phase") not in ("ready", "waiting", "model", "batch", "scheduler_fault"):
+-                _pause(root, state, "supervisor_unknown_phase", str(state.get("phase")))
++            if phase not in ("ready", "waiting", "model", "batch", "scheduler_fault"):
++                _pause(root, state, "supervisor_unknown_phase", str(phase))
+                 return
+             if _active_worker(root, state):
++                once(state, "scheduler_orphan_worker",
++                     "scheduler exited but worker still running; waiting safely before recovery",
++                     (phase, ledger.get("restart_count", 0)))
+                 time.sleep(poll_seconds)
+                 continue
+             config = _read(paths.internal_path(root, "config.json"), {}) or {}
+@@ -304,6 +381,11 @@ def _supervise_under_guard(root, poll_seconds=1.0):
+                         state["retry_at"] = wait_until
+                     lab.write(paths.internal_path(root, "state.json"), state)
+                 if time.time() < wait_until:
++                    key = (state.get("notification_cycle"), state.get("round"), category, wait_until)
++                    if key not in notified:
++                        if _notify(root, dict(state, phase="waiting", reason=category,
++                                              retry_at=wait_until), config, "waiting"):
++                            notified.add(key)
+                     if paths.internal_path(root, "STOP").exists():
+                         return
+                     time.sleep(min(max(0.01, poll_seconds), max(0.01, wait_until - time.time())))
+@@ -331,6 +413,9 @@ def _supervise_under_guard(root, poll_seconds=1.0):
+                 state["reason"] = "scheduler_recovered"
+                 lab.write(paths.internal_path(root, "state.json"), state)
+             fingerprints.append(fingerprint)
++            once(state, "scheduler_recovery",
++                 f"unexpected scheduler exit; recovery attempt {ledger.get('restart_count', 0) + 1}/{budget} ({category})",
++                 (fingerprint, ledger.get("restart_count", 0)))
+             ledger["restart_count"] = ledger.get("restart_count", 0) + 1
+             ledger["last_restart_at"] = time.time()
+             ledger["last_fingerprint"] = fingerprint
+@@ -352,5 +437,43 @@ def _supervise_under_guard(root, poll_seconds=1.0):
+             time.sleep(poll_seconds)
+
+
++def supervisor_running(root):
++    lock_path = paths.internal_path(root, "supervisor.lock")
++    if not lock_path.exists():
++        return False
++    with lock_path.open("a") as lock:
++        try:
++            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        except BlockingIOError:
++            return True
++        return False
++
++
++def watchdog_check(root, *, grace_seconds=120):
++    """One-shot audit for an independent timer. No restarts, kills or model calls."""
++    root = Path(root).resolve()
++    state_path = paths.internal_path(root, "state.json")
++    state = _read(state_path)
++    if not isinstance(state, dict):
++        return "unreadable_state"
++    phase = state.get("phase")
++    running = lab.running(root)
++    if phase in ("paused", "done", "failed"):
++        return "terminal_queued" if _notify(root, state) else "notification_failed"
++    if phase == "waiting" and isinstance(state.get("retry_at"), (int, float)) and state["retry_at"] > time.time():
++        _notify(root, state, event_type="waiting")
++    # Don't report normal process startup / a brief handoff.
++    if time.time() - state_path.stat().st_mtime < grace_seconds:
++        return "startup_or_transition"
++    if supervisor_running(root):
++        return "supervised"
++    # Both processes can disappear together. The outside timer is the fallback.
++    reason = "supervisor_lost" if running else "scheduler_process_lost"
++    detail = "supervisor inactive; scheduler remains running" if running else "scheduler and supervisor both inactive; resume after checking logs"
++    notice = _alert(root, state, reason, detail,
++                    episode=(phase, state.get("round"), tuple(state.get("folders") or [])))
++    return "health_alert_queued" if notice else "notification_failed"
++
++
+ if __name__ == "__main__":
+     supervise(Path(sys.argv[1]))
+diff --git a/test_notifications.py b/test_notifications.py
+index 0924e15..2c28788 100644
+--- a/test_notifications.py
++++ b/test_notifications.py
+@@ -7,6 +7,7 @@ import shutil
+ import subprocess
+ import sys
+ import tempfile
++import threading
+ import unittest
+ from unittest.mock import patch
+
+@@ -95,6 +96,79 @@ class NotificationTest(unittest.TestCase):
+         self.assertIn("失败", notice["subject"])
+         self.assertEqual(notice["status"], "queued")
+
++    def test_wait_notification_once_per_retry_and_distinct_from_pause(self):
++        state = dict(self.state, phase="waiting", reason="quota", retry_at=2000)
++        with patch("mail_notice.kick"):
++            lab.notify(self.root, self.config, state, event_type="waiting")
++            supervisor._notify(self.root, state, self.config, "waiting")
++            lab.notify(self.root, self.config, dict(state, retry_at=3000), event_type="waiting")
++            lab.notify(self.root, self.config, dict(state, phase="paused", reason="quota_timeout"))
++        notices = [json.loads(path.read_text()) for path in mail_notice.directory().glob("*.json")]
++        self.assertEqual(len(notices), 3)
++        waiting = [n for n in notices if n["phase"] == "waiting"]
++        self.assertEqual(len(waiting), 2)
++        self.assertTrue(all("预计下次重试" in n["body"] and "等待自动恢复" in n["subject"] for n in waiting))
++
++    def test_concurrent_notification_producers_do_not_overwrite_outbox(self):
++        state = dict(self.state, phase="paused", reason="invalid_response_exhausted")
++        first_entered = threading.Event()
++        second_started = threading.Event()
++        release_first = threading.Event()
++        original = mail_notice._write_json
++        writes = []
++        errors = []
++
++        def controlled_write(path, value):
++            writes.append(value["status"])
++            if len(writes) == 1:
++                first_entered.set()
++                if not release_first.wait(5):
++                    raise RuntimeError("test synchronization failed")
++            return original(path, value)
++
++        def produce(second=False):
++            try:
++                if second:
++                    second_started.set()
++                mail_notice.enqueue(self.root, self.config, state)
++            except Exception as exc:
++                errors.append(exc)
++
++        with patch("mail_notice._write_json", side_effect=controlled_write):
++            a = threading.Thread(target=produce)
++            b = threading.Thread(target=produce, args=(True,))
++            a.start()
++            self.assertTrue(first_entered.wait(5))
++            b.start()
++            self.assertTrue(second_started.wait(5))
++            release_first.set()
++            a.join(5)
++            b.join(5)
++        self.assertFalse(a.is_alive() or b.is_alive())
++        self.assertEqual(errors, [])
++        self.assertEqual(writes, ["queued"])
++        notice = next(mail_notice.directory().glob("*.json"))
++        with patch("mail_notice.smtplib.SMTP_SSL"):
++            mail_notice.flush("mock", force=True)
++        # A late second producer cannot reset accepted status or attempt count.
++        mail_notice.enqueue(self.root, self.config, state)
++        row = json.loads(notice.read_text())
++        self.assertEqual((row["status"], row["attempts"]), ("smtp_accepted", 1))
++
++    def test_explicit_new_episode_not_suppressed_by_prior_terminal(self):
++        state = dict(self.state, phase="paused", reason="invalid_response_exhausted")
++        with patch("mail_notice.kick"):
++            lab.notify(self.root, self.config, state)
++            lab.notify(self.root, self.config, {**state, "notification_cycle": "new"})
++        self.assertEqual(len(list(mail_notice.directory().glob("*.json"))), 2)
++
++    def test_terminal_notification_survives_malformed_best_metric(self):
++        state = dict(self.state, phase="paused", reason="invalid_response_exhausted",
++                     history=[[{"validation": {}}]])
++        with patch("mail_notice.kick"):
++            lab.notify(self.root, self.config, state)
++        self.assertEqual(len(list(mail_notice.directory().glob("*.json"))), 1)
++
+     def test_legacy_mail_to_fallback_and_current_config_priority(self):
+         resolution = mail_notice.address_resolution()
+         self.assertEqual(resolution["address"], "lab@example.invalid")
+diff --git a/test_supervisor.py b/test_supervisor.py
+index 6e7d873..a842727 100644
+--- a/test_supervisor.py
++++ b/test_supervisor.py
+@@ -86,6 +86,82 @@ class SupervisorTests(unittest.TestCase):
+         lock.close()
+         restart.assert_not_called()
+
++    def test_supervisor_backfills_missing_terminal_notification(self):
++        state = lab.read(paths.internal_path(self.root, "state.json"))
++        state.update(phase="paused", reason="invalid_response_exhausted")
++        lab.write(paths.internal_path(self.root, "state.json"), state)
++        with patch("supervisor.lab.running", return_value=False), patch("supervisor._restart") as restart:
++            supervisor.supervise(self.root, poll_seconds=0)
++            supervisor.supervise(self.root, poll_seconds=0)
++        restart.assert_not_called()
++        notices = list(mail_notice.directory().glob("*.json"))
++        self.assertEqual(len(notices), 1)
++        self.assertEqual(json.loads(notices[0].read_text())["reason"], "invalid_response_exhausted")
++
++    def test_watchdog_reports_both_processes_lost_without_restart(self):
++        state = lab.read(paths.internal_path(self.root, "state.json"))
++        state.update(phase="model")
++        lab.write(paths.internal_path(self.root, "state.json"), state)
++        with patch("supervisor.lab.running", return_value=False), patch("supervisor.supervisor_running", return_value=False), patch("supervisor._restart") as restart:
++            self.assertEqual(supervisor.watchdog_check(self.root, grace_seconds=0), "health_alert_queued")
++            self.assertEqual(supervisor.watchdog_check(self.root, grace_seconds=0), "health_alert_queued")
++        restart.assert_not_called()
++        notices = list(mail_notice.directory().glob("*.json"))
++        self.assertEqual(len(notices), 1)
++        self.assertEqual(json.loads(notices[0].read_text())["reason"], "scheduler_process_lost")
++        self.assertEqual(lab.read(paths.internal_path(self.root, "state.json"))["phase"], "model")
++
++    def test_no_idle_alert_when_worker_active(self):
++        state = lab.read(paths.internal_path(self.root, "state.json"))
++        state.update(phase="model")
++        lab.write(paths.internal_path(self.root, "state.json"), state)
++        sleeps = 0
++        def finish(_):
++            nonlocal sleeps
++            sleeps += 1
++            if sleeps == 3:
++                state.update(phase="done", reason="target")
++                lab.write(paths.internal_path(self.root, "state.json"), state)
++        with patch("supervisor.lab.running", side_effect=[True, True, True, False]), patch("supervisor._active_worker", return_value=True), patch("supervisor.time.sleep", side_effect=finish):
++            supervisor.supervise(self.root, poll_seconds=0)
++        notices = [json.loads(path.read_text()) for path in mail_notice.directory().glob("*.json")]
++        self.assertEqual([n["reason"] for n in notices], ["target"])
++
++    def test_idle_alert_once_and_then_terminal_notice(self):
++        state = lab.read(paths.internal_path(self.root, "state.json"))
++        state.update(phase="model")
++        lab.write(paths.internal_path(self.root, "state.json"), state)
++        sleeps = 0
++        def finish(_):
++            nonlocal sleeps
++            sleeps += 1
++            if sleeps == 3:
++                state.update(phase="paused", reason="model_deadline")
++                lab.write(paths.internal_path(self.root, "state.json"), state)
++        with patch("supervisor.lab.running", side_effect=[True, True, True, False]), patch("supervisor._active_worker", return_value=False), patch("supervisor.time.monotonic", side_effect=[0, 301, 302]), patch("supervisor.time.sleep", side_effect=finish):
++            supervisor.supervise(self.root, poll_seconds=0)
++        notices = [json.loads(path.read_text()) for path in mail_notice.directory().glob("*.json")]
++        self.assertCountEqual([n["reason"] for n in notices], ["scheduler_idle", "model_deadline"])
++
++    def test_manual_resume_preserves_feedback_and_rearms_correction(self):
++        state = {"phase": "paused", "reason": "invalid_response_exhausted",
++                 "response_repairs": 3, "protocol_feedback": [{"path": "jobs[0]"}],
++                 "session": "old-session", "history": [], "retries": 2}
++        self.assertTrue(lab.reset_paused_for_resume(state))
++        self.assertEqual(state["response_repairs"], 0)
++        self.assertEqual(state["protocol_feedback"], [{"path": "jobs[0]"}])
++        self.assertEqual(state["session"], "old-session")
++        cycle = state["notification_cycle"]
++        self.assertFalse(lab.reset_paused_for_resume(state))
++        self.assertEqual(state["notification_cycle"], cycle)
++
++    def test_response_repair_can_use_configured_fallback(self):
++        config = {"model": "primary", "fallback_model": "fallback", "fallback_after_repairs": 1}
++        state = {"history": [], "repairs": 0, "response_repairs": 1}
++        self.assertEqual(lab.selected_model(config, state), "fallback")
++        state["response_repairs"] = 0
++        self.assertEqual(lab.selected_model(config, state), "primary")
++
+     def test_fault_record_contains_state_code_and_log_references(self):
+         folder = Path(self.tmp.name) / "round/job-0"
+         folder.mkdir(parents=True)

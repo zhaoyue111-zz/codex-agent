@@ -689,10 +689,25 @@ def validate_cache_dependency(dependency, spec):
     ):
         if not dependency.get(k):
             raise ValueError("cache missing " + k)
+    # Shared frozen evidence has a producer configuration distinct from its
+    # consumer. An explicitly pinned binding manifest authorizes exact entries;
+    # legacy jobs retain the original consumer-params binding.
+    expected_method_hash = digest(spec.get("params", {}))
+    binding = spec.get("params", {}).get("cache_binding_manifest")
+    if binding is not None:
+        if not isinstance(binding, dict) or set(binding) != {"path", "sha256"}:
+            raise ValueError("cache_binding_manifest requires path and sha256")
+        manifest_path = Path(binding["path"])
+        if filehash(manifest_path) != binding["sha256"]:
+            raise ValueError("cache binding manifest corrupt")
+        manifest = json.loads(manifest_path.read_text())
+        if dependency not in manifest.get("dependencies", []):
+            raise ValueError("cache dependency absent from pinned binding manifest")
+        expected_method_hash = dependency["method_config_hash"]
     if (
         dependency["checkpoint_hash"] != spec["initialization_hash"]
         or dependency["dataset_split_hash"] != spec["dataset_split_hash"]
-        or dependency["method_config_hash"] != digest(spec.get("params", {}))
+        or dependency["method_config_hash"] != expected_method_hash
     ):
         raise ValueError("incompatible cache binding")
     if filehash(Path(dependency["path"])) != dependency["sha256"]:
@@ -898,15 +913,22 @@ def export(output, destination, spec, revision):
         if name == "analysis_review.json":
             write(destination / name, review_value)
         elif name == "validation.json":
-            metrics = read(src)
-            if (
-                not isinstance(metrics, dict)
-                or not metrics
-                or not all(
-                    isinstance(v, (int, float)) and math.isfinite(v)
-                    for v in metrics.values()
-                )
-            ):
+            payload = read(src)
+            summary = payload.get("summary", payload) if isinstance(payload, dict) else None
+            if not isinstance(summary, dict):
+                raise ValueError("aggregate numeric metrics required")
+            metrics = {
+                str(key): value
+                for key, value in summary.items()
+                if isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+            }
+            for key in ("best_iteration", "best_validation_dice"):
+                value = payload.get(key) if isinstance(payload, dict) else None
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                    metrics[key] = value
+            if not metrics:
                 raise ValueError("aggregate numeric metrics required")
             write(destination / name, metrics)
         else:
@@ -930,6 +952,19 @@ def export(output, destination, spec, revision):
     )
     write(destination / "code_revision.json", {"revision": revision})
     checkpoints = analysis.get("checkpoints", {})
+    if isinstance(checkpoints, list):
+        normalized = {}
+        for index, value in enumerate(checkpoints):
+            if not isinstance(value, dict):
+                continue
+            basename = Path(str(value.get("path", ""))).name
+            if basename in ("best.ckpt", "latest.ckpt"):
+                normalized[basename.removesuffix(".ckpt")] = value
+            else:
+                normalized[f"checkpoint_{index}"] = value
+        checkpoints = normalized
+    if not isinstance(checkpoints, dict):
+        checkpoints = {}
     checked_locations = {}
     for name, value in checkpoints.items():
         if not isinstance(value, dict) or "path" not in value or "sha256" not in value:
@@ -1114,6 +1149,26 @@ def supplement(root, plan, owner=None):
         write(p, plans)
 
 
+def _best_checkpoint_hash(review):
+    if not isinstance(review, dict):
+        return None
+    data = review.get("data", {})
+    if not isinstance(data, dict):
+        return None
+    checkpoints = data.get("checkpoints", {})
+    if isinstance(checkpoints, list):
+        best = next(
+            (item for item in checkpoints
+             if isinstance(item, dict) and Path(str(item.get("path", ""))).name == "best.ckpt"),
+            None,
+        )
+    elif isinstance(checkpoints, dict):
+        best = checkpoints.get("best")
+    else:
+        best = None
+    return best.get("sha256") if isinstance(best, dict) else None
+
+
 def report(root, config):
     db = read(paths.internal_path(root, "experiment_registry.json"), {})
     lines = [
@@ -1179,10 +1234,7 @@ def report(root, config):
         for anomaly in analysis_engine.shared_anomalies(usable):
             lines += ["", "### Cross-experiment anomaly", json.dumps(anomaly, ensure_ascii=False)]
     if len(usable) > 1:
-        checkpoint_hashes = [
-            r["data"].get("checkpoints", {}).get("best", {}).get("sha256")
-            for r in usable
-        ]
+        checkpoint_hashes = [_best_checkpoint_hash(r) for r in usable]
         if checkpoint_hashes[0] and len(set(checkpoint_hashes)) == 1:
             lines += [
                 "All best checkpoint hashes are identical: " + checkpoint_hashes[0],
@@ -1194,7 +1246,9 @@ def report(root, config):
         if all(
             row.get("initialization_hash")
             and row.get("attempts")
-            and row["attempts"][-1].get("result", {}).get("research_review", {}).get("data", {}).get("checkpoints", {}).get("best", {}).get("sha256") == row.get("initialization_hash")
+            and _best_checkpoint_hash(
+                row["attempts"][-1].get("result", {}).get("research_review", {})
+            ) == row.get("initialization_hash")
             for row in registry_rows if row.get("status") == "succeeded"
         ) and any(row.get("status") == "succeeded" for row in registry_rows):
             lines += ["All successful experiments selected their initialization checkpoint as best; subsequent training produced no selected-model gain. Post-initialization peaks are reported separately above."]

@@ -95,6 +95,15 @@ class NotificationTest(unittest.TestCase):
         self.assertIn("失败", notice["subject"])
         self.assertEqual(notice["status"], "queued")
 
+    def test_recoverable_scheduler_exception_defers_terminal_notice(self):
+        self.state.update(phase="model", reason=None)
+        with patch("mail_notice.kick") as kick:
+            with self.assertRaisesRegex(RuntimeError, "recoverable"):
+                with lab.on_exit(self.root, self.config, self.state):
+                    raise RuntimeError("recoverable scheduler fault")
+        kick.assert_not_called()
+        self.assertFalse(mail_notice.directory().exists())
+
     def test_legacy_mail_to_fallback_and_current_config_priority(self):
         resolution = mail_notice.address_resolution()
         self.assertEqual(resolution["address"], "lab@example.invalid")
