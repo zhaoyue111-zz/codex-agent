@@ -54,6 +54,46 @@ codex-agent mail-status        # address source, keyring status and durable outb
 
 `codex-agent mail-retry` requests a real SMTP retry for pending notices. `codex-agent mail-setup` checks the existing local Secret Service entry first and prompts only if no saved SMTP credential exists. Mail CLI and its detached dispatcher share the interpreter named in the private `mail-python` file (or `CODEX_AGENT_MAIL_PYTHON`); the selection requires `gi` and the Secret typelib and does not change the Agent or research Conda interpreter. The `mail-to` file in the current private config directory takes precedence over the legacy source `private-config/mail-to`; a conflict is reported by status/doctor. A detached singleton dispatcher continues due retries after the scheduler exits. It stops after eight attempts or 24 hours per notice, and after 32 attempts or 24 hours per dispatcher process. Missing address and credential states are persisted without a busy loop. An `smtp_accepted` notice means the SMTP server accepted the message, not that the recipient mailbox delivered it.
 
+### Non-running and stalled task notices
+
+A terminal `paused` or `done` state is enqueued by the scheduler and independently reconciled by the supervisor even if the exit callback never completes. A timed quota/network wait sends one notice with the next retry time; unexpected scheduler loss, orphan workers, bounded recovery, maintenance, and a live scheduler without a worker for five minutes send deduplicated health alerts. Healthy running Codex/training/evaluation is not a stall merely because output is quiet. Explicitly resuming a paused task creates a new notification episode and refreshes the finite structured-response repair budget while preserving the last validation feedback.
+
+```bash
+codex-agent watchdog --project "$PWD" # backfill a missing terminal/wait notice without resuming
+codex-agent watchdog --all            # check each project's current run only
+codex-agent mail-status
+```
+
+If both scheduler and supervisor are killed, install an independent user timer (no model requests, training, restart, or direct SMTP on the timer stack). Use the actual path returned by `command -v codex-agent`. Example service and timer files:
+
+```ini
+# ~/.config/systemd/user/codex-agent-watchdog.service
+[Unit]
+Description=Codex Agent notification watchdog
+[Service]
+Type=oneshot
+ExecStart=/absolute/path/to/codex-agent watchdog --all
+```
+
+```ini
+# ~/.config/systemd/user/codex-agent-watchdog.timer
+[Unit]
+Description=Check Codex Agent tasks every two minutes
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now codex-agent-watchdog.timer
+```
+
+The timer cannot send while the entire computer, network or user session is unavailable; the persistent outbox retries when the host and credentials are accessible. For a headless session, use a user service manager that remains active after logout (if your host policy allows it). No automatic installation of the timer is performed.
+
+
 ## Data layout
 
 New runs follow this shape. The full project, code, and experiment identity hashes remain in metadata; directory names are readable labels.

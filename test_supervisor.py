@@ -42,6 +42,9 @@ class SupervisorTests(unittest.TestCase):
         })
 
     def test_reconciliation_restarts_once_then_honors_stop(self):
+        state = lab.read(paths.internal_path(self.root, "state.json"))
+        state["notification_cycle"] = "before-recovery"
+        lab.write(paths.internal_path(self.root, "state.json"), state)
         sleeps = 0
 
         def stop_after_restart(_seconds):
@@ -56,6 +59,10 @@ class SupervisorTests(unittest.TestCase):
         event = json.loads(paths.internal_path(self.root, "recovery.jsonl").read_text().splitlines()[0])
         self.assertEqual(event["action"], "restart")
         self.assertEqual(event["phase"], "ready")
+        self.assertNotEqual(
+            lab.read(paths.internal_path(self.root, "state.json"))["notification_cycle"],
+            "before-recovery",
+        )
 
     def test_repeated_fingerprint_fuses(self):
         fingerprint = supervisor._fingerprint(lab.read(paths.internal_path(self.root, "state.json")))
@@ -85,6 +92,101 @@ class SupervisorTests(unittest.TestCase):
             supervisor.supervise(self.root, poll_seconds=0)
         lock.close()
         restart.assert_not_called()
+
+    def test_supervisor_backfills_missing_terminal_notice_once(self):
+        state = lab.read(paths.internal_path(self.root, "state.json"))
+        state.update(phase="paused", reason="invalid_response_exhausted")
+        lab.write(paths.internal_path(self.root, "state.json"), state)
+        with patch("supervisor.lab.running", return_value=False), patch("supervisor._restart") as restart:
+            supervisor.supervise(self.root, poll_seconds=0)
+            supervisor.supervise(self.root, poll_seconds=0)
+        restart.assert_not_called()
+        notices = list(mail_notice.directory().glob("*.json"))
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(json.loads(notices[0].read_text())["reason"], "invalid_response_exhausted")
+
+    def test_independent_watchdog_alerts_after_both_processes_exit(self):
+        state = lab.read(paths.internal_path(self.root, "state.json"))
+        state.update(phase="model")
+        lab.write(paths.internal_path(self.root, "state.json"), state)
+        with patch("supervisor.lab.running", return_value=False), patch("supervisor.supervisor_running", return_value=False):
+            self.assertEqual(supervisor.watchdog_check(self.root, grace_seconds=0), "health_alert_queued")
+            self.assertEqual(supervisor.watchdog_check(self.root, grace_seconds=0), "health_alert_queued")
+        notices = list(mail_notice.directory().glob("*.json"))
+        self.assertEqual(len(notices), 1)
+        notice = json.loads(notices[0].read_text())
+        self.assertEqual(notice["reason"], "scheduler_process_lost")
+        self.assertEqual(lab.read(paths.internal_path(self.root, "state.json"))["phase"], "model")
+
+    def test_independent_watchdog_waits_five_minutes_of_observed_absence(self):
+        state = lab.read(paths.internal_path(self.root, "state.json"))
+        state.update(phase="model")
+        lab.write(paths.internal_path(self.root, "state.json"), state)
+        with patch("supervisor.lab.running", return_value=False), \
+                patch("supervisor.supervisor_running", return_value=False):
+            self.assertEqual(supervisor.watchdog_check(self.root), "grace_period")
+            observation_path = paths.internal_path(self.root, "watchdog-state.json")
+            observation = lab.read(observation_path)
+            observation["since"] -= 301
+            lab.write(observation_path, observation)
+            self.assertEqual(supervisor.watchdog_check(self.root), "health_alert_queued")
+
+    def test_independent_watchdog_respects_running_work_and_planned_wait(self):
+        state = lab.read(paths.internal_path(self.root, "state.json"))
+        state.update(phase="model")
+        lab.write(paths.internal_path(self.root, "state.json"), state)
+        with patch("supervisor.lab.running", return_value=True), \
+                patch("supervisor.supervisor_running", return_value=False), \
+                patch("supervisor._active_worker", return_value=True):
+            self.assertEqual(supervisor.watchdog_check(self.root, grace_seconds=0), "effective_worker_running")
+        state.update(phase="waiting", reason="quota", retry_at=supervisor.time.time() + 600)
+        lab.write(paths.internal_path(self.root, "state.json"), state)
+        with patch("supervisor.lab.running", return_value=False), patch("supervisor.supervisor_running", return_value=False):
+            self.assertEqual(supervisor.watchdog_check(self.root, grace_seconds=0), "planned_wait")
+        notices = [json.loads(path.read_text()) for path in mail_notice.directory().glob("*.json")]
+        self.assertEqual([notice["phase"] for notice in notices], ["waiting"])
+        self.assertIn("预计下次重试", notices[0]["body"])
+
+    def test_live_scheduler_without_worker_alerts_after_five_minutes(self):
+        state = lab.read(paths.internal_path(self.root, "state.json"))
+        state.update(phase="model", folders=[])
+        lab.write(paths.internal_path(self.root, "state.json"), state)
+        sleeps = 0
+
+        def transition(_seconds):
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps == 2:
+                state.update(phase="paused", reason="model_deadline")
+                lab.write(paths.internal_path(self.root, "state.json"), state)
+
+        with patch("supervisor.lab.running", side_effect=[True, True, False]), \
+                patch("supervisor._active_worker", return_value=False), \
+                patch("supervisor.time.monotonic", side_effect=[0, 301]), \
+                patch("supervisor.time.sleep", side_effect=transition):
+            supervisor.supervise(self.root, poll_seconds=0)
+        notices = [json.loads(path.read_text()) for path in mail_notice.directory().glob("*.json")]
+        self.assertCountEqual([notice["reason"] for notice in notices], ["scheduler_idle", "model_deadline"])
+
+    def test_quiet_running_codex_or_training_worker_does_not_trigger_idle_alert(self):
+        state = lab.read(paths.internal_path(self.root, "state.json"))
+        state.update(phase="model", folders=[])
+        lab.write(paths.internal_path(self.root, "state.json"), state)
+        sleeps = 0
+
+        def transition(_seconds):
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps == 3:
+                state.update(phase="done", reason="target")
+                lab.write(paths.internal_path(self.root, "state.json"), state)
+
+        with patch("supervisor.lab.running", side_effect=[True, True, True, False]), \
+                patch("supervisor._active_worker", return_value=True), \
+                patch("supervisor.time.sleep", side_effect=transition):
+            supervisor.supervise(self.root, poll_seconds=0)
+        notices = [json.loads(path.read_text()) for path in mail_notice.directory().glob("*.json")]
+        self.assertEqual([notice["reason"] for notice in notices], ["target"])
 
     def test_fault_record_contains_state_code_and_log_references(self):
         folder = Path(self.tmp.name) / "round/job-0"

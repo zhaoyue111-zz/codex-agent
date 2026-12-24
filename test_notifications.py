@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -64,10 +66,13 @@ class NotificationTest(unittest.TestCase):
         self.assertEqual(len(notices), 1)
         connection = smtp.return_value.__enter__.return_value
         connection.send_message.side_effect = OSError("temporary SMTP failure")
+        connection.send_message.return_value = {}
         result = mail_notice.flush("mock", force=True)
         self.assertEqual(result["send_failed"], 1)
         item = json.loads(notices[0].read_text())
         self.assertEqual(item["status"], "send_failed")
+        self.assertEqual(item["last_error"], "OSError")
+        self.assertEqual(item["last_error_reason"], "temporary SMTP failure")
         connection.send_message.side_effect = None
         result = mail_notice.flush("mock", force=True)
         self.assertEqual(result["smtp_accepted"], 1)
@@ -77,23 +82,89 @@ class NotificationTest(unittest.TestCase):
         self.assertIn("成功", str(message["Subject"]))
         self.assertIn("0.9400", message.get_content())
         self.assertNotIn(str(self.root), message.get_content())
-        self.assertEqual(json.loads(notices[0].read_text())["status"], "smtp_accepted")
+        sent = json.loads(notices[0].read_text())
+        self.assertEqual(sent["status"], "smtp_accepted")
+        self.assertEqual(sent["status_reason"], "smtp_server_accepted_message")
 
-    def test_wait_is_not_notified_and_final_pause_is_persisted(self):
-        self.state.update(phase="waiting", reason="quota")
+    def test_wait_and_final_pause_are_persisted_with_wait_eta(self):
+        self.state.update(phase="waiting", reason="quota", retry_at=time.time() + 3600)
         with patch("mail_notice.kick") as kick:
             with lab.on_exit(self.root, self.config, self.state):
                 pass
             kick.assert_not_called()
             self.assertFalse(mail_notice.directory().exists())
+            lab.notify(self.root, self.config, self.state, event_type="waiting")
             self.state.update(phase="paused", reason="low_disk", folders=["/run/call-2"])
             with lab.on_exit(self.root, self.config, self.state):
                 pass
-        kick.assert_called_once()
-        notice = json.loads(next(mail_notice.directory().glob("*.json")).read_text())
+        self.assertEqual(kick.call_count, 2)
+        notices = [json.loads(path.read_text()) for path in mail_notice.directory().glob("*.json")]
+        waiting = next(notice for notice in notices if notice["phase"] == "waiting")
+        notice = next(notice for notice in notices if notice["phase"] == "paused")
+        self.assertIn("预计下次重试", waiting["body"])
+        self.assertIn("等待自动恢复", waiting["subject"])
         self.assertIn("磁盘空间不足", notice["body"])
         self.assertIn("失败", notice["subject"])
         self.assertEqual(notice["status"], "queued")
+
+    def test_same_wait_deduplicates_and_new_retry_time_is_a_new_event(self):
+        first = dict(self.state, phase="waiting", reason="network", retry_at=time.time() + 600)
+        second = dict(first, retry_at=first["retry_at"] + 600)
+        with patch("mail_notice.kick"):
+            lab.notify(self.root, self.config, first, event_type="waiting")
+            supervisor._notify(self.root, first, self.config, "waiting")
+            lab.notify(self.root, self.config, second, event_type="waiting")
+        notices = [json.loads(path.read_text()) for path in mail_notice.directory().glob("*.json")]
+        self.assertEqual(len(notices), 2)
+        self.assertTrue(all("预计下次重试" in notice["body"] for notice in notices))
+
+    def test_concurrent_duplicate_notifications_enqueue_once(self):
+        state = dict(self.state, phase="paused", reason="invalid_response_exhausted")
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        original = mail_notice._write_json
+        writes = []
+        failures = []
+
+        def controlled_write(path, value):
+            writes.append(value["id"])
+            if len(writes) == 1:
+                first_entered.set()
+                if not release_first.wait(5):
+                    raise RuntimeError("test synchronization failed")
+            return original(path, value)
+
+        def produce():
+            try:
+                mail_notice.enqueue(self.root, self.config, state)
+            except Exception as exc:
+                failures.append(exc)
+
+        with patch("mail_notice._write_json", side_effect=controlled_write):
+            first = threading.Thread(target=produce)
+            second = threading.Thread(target=produce)
+            first.start()
+            self.assertTrue(first_entered.wait(5))
+            second.start()
+            release_first.set()
+            first.join(5)
+            second.join(5)
+        self.assertFalse(first.is_alive() or second.is_alive())
+        self.assertEqual(failures, [])
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(len(list(mail_notice.directory().glob("*.json"))), 1)
+
+    def test_reoccurring_same_failure_after_resume_is_a_new_event(self):
+        state = dict(self.state, phase="paused", reason="invalid_response_exhausted")
+        with patch("mail_notice.kick"):
+            lab.notify(self.root, self.config, state)
+            lab.notify(self.root, self.config, {**state, "notification_cycle": "recovered-again"})
+        notices = list(mail_notice.directory().glob("*.json"))
+        self.assertEqual(len(notices), 2)
+        self.assertEqual(
+            {json.loads(path.read_text())["reason"] for path in notices},
+            {"invalid_response_exhausted"},
+        )
 
     def test_recoverable_scheduler_exception_defers_terminal_notice(self):
         self.state.update(phase="model", reason=None)

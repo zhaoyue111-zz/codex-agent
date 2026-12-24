@@ -231,10 +231,26 @@ def summary(config, state, winner):
         "completion_incomplete": "任务交付项未完成",
         "invalid_response_exhausted": "模型回复校验重试用尽",
         "exception": "调度器异常",
+        "scheduler_process_lost": "调度器进程失活",
+        "scheduler_idle": "调度器长期无有效工作进程",
+        "scheduler_orphan_worker": "调度器已退出，遗留工作进程仍运行",
+        "supervisor_lost": "监督器进程失活",
+        "scheduler_recovery": "调度器异常，正在尝试恢复",
+        "scheduler_maintenance": "调度器异常，正在尝试维护修复",
+        "supervisor_exception": "监督器异常",
+        "scheduler_interrupted": "调度器被中断",
+        "agent_configuration_error": "Codex 请求配置不兼容",
+        "codex_incompatible": "Codex 版本或参数不兼容",
+        "proxy_recovery_error": "代理恢复失败",
+        "dispatch_io_error": "实验派发存储错误",
+        "context_budget_insufficient": "上下文预算不足",
+        "supervisor_unknown_phase": "未知调度阶段",
     }
     reason = state.get("reason", "")
     phase = state.get("phase", "failed")
     outcome = (
+        "等待自动恢复" if phase == "waiting" else
+        "异常，需要关注" if phase == "alert" else
         "成功"
         if reason == "target"
         else (
@@ -243,11 +259,22 @@ def summary(config, state, winner):
             else "失败"
         )
     )
-    cause = reasons.get(reason, "请查看本地日志")
+    cause = ("网络异常，等待重试" if phase == "waiting" and reason == "network"
+             else reasons.get(reason, "请查看本地日志"))
     name = Path(config.get("project", "unknown")).name.replace("\n", " ").replace("\r", " ")[:72]
     lines = [
         f"{name}：{outcome}，{cause}。第 {state.get('round', 0)} 轮，共 {state.get('searches', 0)} 组。"
     ]
+    retry_at = state.get("retry_at")
+    if phase == "waiting":
+        if isinstance(retry_at, (float, int)) and retry_at > 0:
+            try:
+                resume_time = datetime.fromtimestamp(retry_at).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+            except (OverflowError, OSError, ValueError):
+                resume_time = "暂未确定"
+        else:
+            resume_time = "暂未确定"
+        lines.append("预计下次重试：" + resume_time)
     if winner:
         metric = config.get("metric", "metric")
         value = (winner.get("validation") or {}).get(metric)
@@ -278,6 +305,13 @@ def _event_id(root, state, event_type):
         "folders": state.get("folders", []),
         "fingerprint": (state.get("scheduler_fault") or {}).get("fingerprint"),
     }
+    # The same terminal state observed by scheduler and supervisor is one event.
+    # A later explicit resume constitutes a new episode. Older persisted notices
+    # retain their original identity when no cycle was assigned.
+    if state.get("notification_cycle"):
+        identity["cycle"] = state["notification_cycle"]
+    if state.get("phase") in ("waiting", "alert"):
+        identity["episode"] = state.get("notice_episode", state.get("retry_at"))
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
@@ -298,21 +332,31 @@ def enqueue(root, config, state, winner=None, *, event_type="terminal"):
         checked_paths=resolution["checked_paths"],
         recipient_conflict=resolution["conflict"],
         status="queued" if resolution["address"] else "notification_not_configured",
+        status_reason="awaiting_smtp_attempt" if resolution["address"] else "recipient_not_configured",
         attempts=0,
         next_attempt_at=time.time() if resolution["address"] else None,
         created_epoch=time.time(),
         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
     )
     path = mailbox / (notice["id"] + ".json")
-    if not path.exists():
-        _write_json(path, notice)
+    # Multiple observers may report the same state concurrently. Serialize
+    # creation separately from the SMTP worker lock; never replace sent state.
+    with (mailbox / "enqueue.lock").open("a") as lock:
+        os.chmod(mailbox / "enqueue.lock", 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not path.exists():
+            _write_json(path, notice)
     return path
 
 
 def notify_terminal(root, config, state, winner=None, *, event_type="terminal"):
     try:
         path = enqueue(root, config, state, winner, event_type=event_type)
-        kick()
+        # A periodic watchdog can reconcile an already accepted terminal event
+        # without spawning a useless dispatcher or resending the message.
+        current = json.loads(path.read_text(encoding="utf-8"))
+        if current.get("status") not in ("smtp_accepted", "retry_exhausted"):
+            kick()
         return path
     except Exception as exc:
         try:
@@ -334,12 +378,19 @@ def _created_epoch(notice):
         return time.time()
 
 
-def _reschedule(notice, status, error_type, now):
+def _reschedule(notice, status, error_type, now, error_detail=None):
     notice["attempts"] = int(notice.get("attempts", 0)) + 1
     age = max(0, now - _created_epoch(notice))
-    notice.update(last_error=error_type, last_attempt_at=now)
+    reason = error_detail or error_type
+    notice.update(
+        last_error=error_type,
+        last_error_reason=reason,
+        status_reason=reason,
+        last_attempt_at=now,
+    )
     if notice["attempts"] >= MAX_SEND_ATTEMPTS or age >= MAX_SEND_AGE_SECONDS:
         notice.update(status="retry_exhausted", exhaustion_reason="send_limit",
+                      status_reason="retry_limit_exhausted: " + reason,
                       exhausted_at=now, next_attempt_at=None)
     else:
         delay = min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * (2 ** min(10, notice["attempts"] - 1)))
@@ -364,12 +415,14 @@ def flush(password=None, *, force=False, max_attempts=None, deadline=None):
                 continue
             if int(notice.get("attempts", 0)) >= MAX_SEND_ATTEMPTS:
                 notice.update(status="retry_exhausted", exhaustion_reason="attempt_limit",
+                              status_reason="retry_limit_exhausted: attempt_limit",
                               exhausted_at=time.time(), next_attempt_at=None)
                 _write_json(path, notice)
                 exhausted += 1
                 continue
             if time.time() - _created_epoch(notice) >= MAX_SEND_AGE_SECONDS:
                 notice.update(status="retry_exhausted", exhaustion_reason="age_limit",
+                              status_reason="retry_limit_exhausted: age_limit",
                               exhausted_at=time.time(), next_attempt_at=None)
                 _write_json(path, notice)
                 exhausted += 1
@@ -377,6 +430,7 @@ def flush(password=None, *, force=False, max_attempts=None, deadline=None):
             if not resolution["address"]:
                 notice.update(
                     status="notification_not_configured",
+                    status_reason="recipient_not_configured",
                     to=None,
                     recipient_source=None,
                     checked_paths=resolution["checked_paths"],
@@ -423,9 +477,12 @@ def flush(password=None, *, force=False, max_attempts=None, deadline=None):
                     "smtp.qq.com", 465, timeout=12, context=ssl.create_default_context()
                 ) as smtp:
                     smtp.login(notice["to"], credential)
-                    smtp.send_message(message)
+                    refused = smtp.send_message(message)
+                    if refused:
+                        raise smtplib.SMTPRecipientsRefused(refused)
             except Exception as exc:
-                _reschedule(notice, "send_failed", type(exc).__name__, now)
+                detail = " ".join(str(exc).split())[:500]
+                _reschedule(notice, "send_failed", type(exc).__name__, now, detail)
                 exhausted += notice.get("status") == "retry_exhausted"
                 _write_json(path, notice)
                 failed += 1
@@ -433,9 +490,11 @@ def flush(password=None, *, force=False, max_attempts=None, deadline=None):
                 notice["attempts"] = int(notice.get("attempts", 0)) + 1
                 notice.update(
                     status="smtp_accepted",
+                    status_reason="smtp_server_accepted_message",
                     smtp_accepted_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     next_attempt_at=None,
                     last_error=None,
+                    last_error_reason=None,
                 )
                 _write_json(path, notice)
                 accepted += 1
@@ -587,9 +646,14 @@ def status_snapshot(*, check_keyring=False):
             "id": notice.get("id", path.stem),
             "status": status,
             "reason": notice.get("reason"),
+            "phase": notice.get("phase"),
+            "event_type": notice.get("event_type"),
+            "created_at": notice.get("created_at"),
             "attempts": notice.get("attempts", 0),
             "next_attempt_at": notice.get("next_attempt_at"),
             "last_error": notice.get("last_error"),
+            "last_error_reason": notice.get("last_error_reason"),
+            "status_reason": notice.get("status_reason"),
         })
     credential = "not_checked"
     credential_python = mail_runtime_python()

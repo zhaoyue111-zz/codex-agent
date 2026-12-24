@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import traceback
+import uuid
 import mail_notice
 import research
 import protocol
@@ -1970,6 +1971,7 @@ def initialize(root, path, project=None, task=None, options=None):
         paths.internal_path(root, "state.json"),
         dict(
             phase="ready",
+            notification_cycle=uuid.uuid4().hex,
             session=None,
             round=0,
             repairs=0,
@@ -2006,20 +2008,28 @@ def phase_gate(phase):
         yield gate
 
 
-def notify(root, config, state):
-    event_type = "failed" if state.get("phase") == "failed" else "terminal"
+def notify(root, config, state, event_type=None):
+    event_type = event_type or ("failed" if state.get("phase") == "failed" else "terminal")
+    try:
+        winner = best(state, config)
+    except (KeyError, TypeError, ValueError):
+        winner = None
     notice = mail_notice.notify_terminal(
-        root, config, state, best(state, config), event_type=event_type
+        root, config, state, winner, event_type=event_type
     )
-    status = "queued" if notice else "enqueue_failed"
+    status = "enqueue_failed"
+    if notice:
+        try:
+            status = read(notice).get("status", "queued")
+        except (OSError, ValueError, TypeError, AttributeError):
+            status = "queued"
     resolution = mail_notice.address_resolution()
-    if not resolution["address"]:
-        status = "notification_not_configured"
     log_event(
         root,
         f"notification event={event_type} status={status} "
         f"recipient_source={resolution.get('source') or 'none'}",
     )
+    return notice
 
 
 @contextmanager
@@ -2033,7 +2043,7 @@ def on_exit(root, config, state):
         log_event(root, "interim scheduler exception; terminal email deferred")
         raise
     else:
-        if state["phase"] == "done":
+        if state.get("phase") in ("paused", "done", "failed"):
             notify(root, config, state)
 
 
@@ -2136,6 +2146,7 @@ def _run_scheduler(root, resume, inherited=None):
             )
             write(paths.internal_path(root, "state.json"), state)
             log_event(root, f"Codex capability check failed: {exc}")
+            notify(root, config, state)
             return
         try:
             # Reconcile leases and owner identity left by SIGKILL or machine restart.
@@ -2155,6 +2166,7 @@ def _run_scheduler(root, resume, inherited=None):
             state.update(phase="paused", reason="proxy_recovery_error", pause_detail=str(exc))
             write(paths.internal_path(root, "state.json"), state)
             log_event(root, f"proxy recovery failed: {type(exc).__name__}: {exc}")
+            notify(root, config, state)
 
 
 def schedule(root, resume, inherited, config, state):
@@ -2172,11 +2184,11 @@ def schedule(root, resume, inherited, config, state):
         if inherited is None:
             stop.unlink(missing_ok=True)
         if state["phase"] == "paused":
+            state["notification_cycle"] = uuid.uuid4().hex
             if state.get("reason") == "invalid_response_exhausted":
                 # Explicit operator resume starts a fresh bounded correction
-                # budget after repair; historical failures remain in JSONL.
+                # budget; keep its validation feedback for the next request.
                 state["response_repairs"] = 0
-                state.pop("protocol_feedback", None)
             state.update(phase="waiting", retries=0)
     while True:
         write(paths.internal_path(root, "state.json"), state)
@@ -2199,6 +2211,8 @@ def schedule(root, resume, inherited, config, state):
             print(phase, state.get("reason", ""), flush=True)
             return
         if phase in ("ready", "waiting"):
+            if phase == "waiting" and state.get("retry_at", 0) > time.time():
+                notify(root, config, state, event_type="waiting")
             while time.time() < state.get("retry_at", 0):
                 if stop.exists():
                     state.update(phase="paused", reason="interrupted", pause_detail="user stop requested during retry wait")

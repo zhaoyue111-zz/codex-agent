@@ -14,10 +14,13 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import uuid
 
 import lab
 import mail_notice
 import paths
+
+IDLE_NOTICE_SECONDS = 300
 
 
 def _read(path, default=None):
@@ -97,25 +100,33 @@ def _fingerprint(state):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def _notify(root, state, config=None, event_type="terminal"):
+    """Idempotent scheduler-independent notification; never runs SMTP inline."""
+    if config is None:
+        config = _read(paths.internal_path(root, "config.json"), {}) or {}
+    try:
+        return lab.notify(root, config, state, event_type=event_type)
+    except Exception as exc:
+        # A failure in diagnostics/logging cannot stop recovery.
+        try:
+            lab.log_event(root, f"notification enqueue error: {type(exc).__name__}")
+        except OSError:
+            pass
+        return None
+
+
+def _alert(root, state, reason, detail, *, config=None, episode=None):
+    return _notify(root, dict(state, phase="alert", reason=reason,
+                              pause_detail=detail, notice_episode=episode),
+                   config, "health_alert")
+
+
 def _pause(root, state, reason, detail):
     state.update(phase="paused", reason=reason, pause_detail=detail)
     state.pop("recovery_phase", None)
     lab.write(paths.internal_path(root, "state.json"), state)
     lab.log_event(root, f"supervisor paused: {reason}: {detail}")
-    try:
-        config = _read(paths.internal_path(root, "config.json"), {}) or {}
-        mail_notice.notify_terminal(
-            root, config, state, event_type="supervisor_pause"
-        )
-        resolution = mail_notice.address_resolution()
-        lab.log_event(
-            root,
-            "notification event=supervisor_pause status="
-            + ("queued" if resolution.get("address") else "notification_not_configured")
-            + " recipient_source=" + (resolution.get("source") or "none"),
-        )
-    except Exception as exc:
-        lab.log_event(root, f"notification enqueue error: {type(exc).__name__}")
+    _notify(root, state, event_type="supervisor_pause")
 
 
 def _fault_class(state, root):
@@ -144,6 +155,9 @@ def _fault_class(state, root):
 def _maintenance(root, state, fingerprint, budget):
     fault = state.get("scheduler_fault") or {}
     fault = dict(fault, fingerprint=fingerprint)
+    _alert(root, state, "scheduler_maintenance",
+           "scheduler fault; running bounded maintenance (no automatic deployment)",
+           episode=fingerprint)
     try:
         import maintenance
         result = maintenance.run_repair(root, fault)
@@ -157,6 +171,10 @@ def _maintenance(root, state, fingerprint, budget):
         _pause(root, state, "maintenance_budget_exhausted", f"independent maintenance budget {budget} exhausted")
     elif result.get("status") not in ("candidate_ready", "validation_failed"):
         _pause(root, state, "maintenance_failed", json.dumps(result, ensure_ascii=False))
+    else:
+        saved = _read(paths.internal_path(root, "state.json"), state)
+        if saved.get("phase") in ("paused", "done", "failed"):
+            _notify(root, saved)
     return result
 
 
@@ -221,6 +239,12 @@ def supervise(root, poll_seconds=1.0):
             return
         try:
             return _supervise_under_guard(root, poll_seconds)
+        except Exception as exc:
+            state = _read(paths.internal_path(root, "state.json"), {}) or {}
+            _alert(root, state, "supervisor_exception",
+                   f"supervisor exited: {type(exc).__name__}; see supervisor.stderr.log",
+                   episode=uuid.uuid4().hex)
+            raise
         finally:
             fcntl.flock(migration_guard, fcntl.LOCK_UN)
 
@@ -236,19 +260,82 @@ def _supervise_under_guard(root, poll_seconds=1.0):
         lab.write(paths.internal_path(root, "supervisor.pid.json"), os.getpid())
         state_file = paths.internal_path(root, "supervisor-state.json")
         ledger = _read(state_file, {"restart_count": 0, "fingerprints": []})
+        idle_since = None
+        idle_key = None
+        notified = set()
+
+        def once(state, reason, detail, episode=None):
+            key = (state.get("notification_cycle"), state.get("round"),
+                   reason, str(episode))
+            if key not in notified:
+                if _alert(root, state, reason, detail, episode=episode):
+                    notified.add(key)
+
         while True:
-            if paths.internal_path(root, "STOP").exists():
-                return
             state = _read(paths.internal_path(root, "state.json"), {}) or {}
-            if state.get("phase") in ("paused", "done"):
+            phase = state.get("phase")
+            running = lab.running(root)
+            # The scheduler writes terminal state before its own exit callback.
+            # Reconcile the durable outbox even if the exit callback hangs.
+            # Same event identity: no double mail, no silent fast exit.
+            if phase in ("paused", "done", "failed"):
+                key = ("terminal", mail_notice._event_id(root, state, "terminal"))
+                if key not in notified:
+                    if _notify(root, state):
+                        notified.add(key)
+                if running:
+                    # A resume may be acquiring the lock while the previous
+                    # terminal state is still present. Re-read rather than
+                    # abandoning supervision of that new episode.
+                    time.sleep(poll_seconds)
+                    continue
                 return
-            if lab.running(root):
+            if paths.internal_path(root, "STOP").exists():
+                if running:
+                    time.sleep(poll_seconds)
+                    continue
+                if not _active_worker(root, state):
+                    _pause(root, state, "interrupted", "user stop requested; scheduler no longer running")
+                else:
+                    _alert(root, state, "scheduler_orphan_worker",
+                           "stop requested but worker still active; no duplicate worker started")
+                return
+            if running:
+                retry_at = state.get("retry_at")
+                if phase == "waiting" and isinstance(retry_at, (int, float)) and retry_at > time.time():
+                    key = (state.get("notification_cycle"), state.get("round"),
+                           "waiting", retry_at)
+                    if key not in notified:
+                        if _notify(root, state, event_type="waiting"):
+                            notified.add(key)
+                    idle_since = idle_key = None
+                elif phase in ("ready", "waiting", "model", "batch") and not _active_worker(root, state):
+                    current_key = (phase, state.get("round"), tuple(state.get("folders") or []))
+                    if current_key != idle_key:
+                        idle_key, idle_since = current_key, time.monotonic()
+                    elif time.monotonic() - idle_since >= IDLE_NOTICE_SECONDS:
+                        once(state, "scheduler_idle",
+                             f"{phase}: scheduler is alive but no worker started for {IDLE_NOTICE_SECONDS}s; inspect scheduler.log",
+                             current_key)
+                else:
+                    idle_since = idle_key = None
                 time.sleep(poll_seconds)
                 continue
-            if state.get("phase") not in ("ready", "waiting", "model", "batch", "scheduler_fault"):
-                _pause(root, state, "supervisor_unknown_phase", str(state.get("phase")))
+            retry_at = state.get("retry_at")
+            if phase == "waiting" and isinstance(retry_at, (int, float)) and retry_at > time.time():
+                key = (state.get("notification_cycle"), state.get("round"), "waiting", retry_at)
+                if key not in notified:
+                    if _notify(root, state, event_type="waiting"):
+                        notified.add(key)
+                time.sleep(min(max(0.01, poll_seconds), max(0.01, retry_at - time.time())))
+                continue
+            if phase not in ("ready", "waiting", "model", "batch", "scheduler_fault"):
+                _pause(root, state, "supervisor_unknown_phase", str(phase))
                 return
             if _active_worker(root, state):
+                once(state, "scheduler_orphan_worker",
+                     "scheduler exited but worker still running; waiting safely before recovery",
+                     (phase, ledger.get("restart_count", 0)))
                 time.sleep(poll_seconds)
                 continue
             config = _read(paths.internal_path(root, "config.json"), {}) or {}
@@ -304,6 +391,11 @@ def _supervise_under_guard(root, poll_seconds=1.0):
                         state["retry_at"] = wait_until
                     lab.write(paths.internal_path(root, "state.json"), state)
                 if time.time() < wait_until:
+                    key = (state.get("notification_cycle"), state.get("round"), category, wait_until)
+                    if key not in notified:
+                        if _notify(root, dict(state, phase="waiting", reason=category,
+                                              retry_at=wait_until), config, "waiting"):
+                            notified.add(key)
                     if paths.internal_path(root, "STOP").exists():
                         return
                     time.sleep(min(max(0.01, poll_seconds), max(0.01, wait_until - time.time())))
@@ -331,6 +423,9 @@ def _supervise_under_guard(root, poll_seconds=1.0):
                 state["reason"] = "scheduler_recovered"
                 lab.write(paths.internal_path(root, "state.json"), state)
             fingerprints.append(fingerprint)
+            once(state, "scheduler_recovery",
+                 f"unexpected scheduler exit; recovery attempt {ledger.get('restart_count', 0) + 1}/{budget} ({category})",
+                 (fingerprint, ledger.get("restart_count", 0)))
             ledger["restart_count"] = ledger.get("restart_count", 0) + 1
             ledger["last_restart_at"] = time.time()
             ledger["last_fingerprint"] = fingerprint
@@ -343,13 +438,80 @@ def _supervise_under_guard(root, poll_seconds=1.0):
             }
             _append(paths.internal_path(root, "recovery.jsonl"), event)
             lab.log_event(root, f"supervisor restart {ledger['restart_count']}/{budget} phase={state.get('phase')}")
+            previous_cycle = state.get("notification_cycle")
+            state["notification_cycle"] = uuid.uuid4().hex
+            lab.write(paths.internal_path(root, "state.json"), state)
             pid = _restart(root, config)
             if not pid:
+                if previous_cycle is None:
+                    state.pop("notification_cycle", None)
+                else:
+                    state["notification_cycle"] = previous_cycle
+                lab.write(paths.internal_path(root, "state.json"), state)
                 time.sleep(poll_seconds)
                 continue
             event["pid"] = pid
             _append(paths.internal_path(root, "recovery.jsonl"), dict(event, action="restart_started"))
             time.sleep(poll_seconds)
+
+
+def supervisor_running(root):
+    lock_path = paths.internal_path(root, "supervisor.lock")
+    if not lock_path.exists():
+        return False
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+
+
+def watchdog_check(root, *, grace_seconds=300):
+    """One-shot audit for an independent timer. No restarts, kills or model calls."""
+    root = Path(root).resolve()
+    state_path = paths.internal_path(root, "state.json")
+    state = _read(state_path)
+    if not isinstance(state, dict):
+        return "unreadable_state"
+    phase = state.get("phase")
+    running = lab.running(root)
+    if phase in ("paused", "done", "failed"):
+        return "terminal_queued" if _notify(root, state) else "notification_failed"
+    if phase == "waiting" and isinstance(state.get("retry_at"), (int, float)) and state["retry_at"] > time.time():
+        _notify(root, state, event_type="waiting")
+        paths.internal_path(root, "watchdog-state.json").unlink(missing_ok=True)
+        return "planned_wait"
+    if _active_worker(root, state):
+        paths.internal_path(root, "watchdog-state.json").unlink(missing_ok=True)
+        return "effective_worker_running"
+    if supervisor_running(root):
+        paths.internal_path(root, "watchdog-state.json").unlink(missing_ok=True)
+        return "supervised"
+    # Measure continuous absence from the first independent observation. State
+    # age alone cannot distinguish a long active run from a recently lost PID.
+    signature = {
+        "phase": phase,
+        "round": state.get("round"),
+        "folders": state.get("folders", []),
+        "notification_cycle": state.get("notification_cycle"),
+        "fault": (state.get("scheduler_fault") or {}).get("fingerprint"),
+    }
+    key = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
+    observation_path = paths.internal_path(root, "watchdog-state.json")
+    now = time.time()
+    observation = _read(observation_path, {}) or {}
+    if observation.get("key") != key or not isinstance(observation.get("since"), (int, float)):
+        observation = {"key": key, "since": now}
+        lab.write(observation_path, observation)
+    if now - observation["since"] < grace_seconds:
+        return "grace_period"
+    # Both processes can disappear together. The outside timer is the fallback.
+    reason = "supervisor_lost" if running else "scheduler_process_lost"
+    detail = "supervisor inactive; scheduler remains running" if running else "scheduler and supervisor both inactive; resume after checking logs"
+    notice = _alert(root, state, reason, detail,
+                    episode=(phase, state.get("round"), tuple(state.get("folders") or [])))
+    return "health_alert_queued" if notice else "notification_failed"
 
 
 if __name__ == "__main__":

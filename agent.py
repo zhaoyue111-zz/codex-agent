@@ -548,7 +548,7 @@ def logs(
         body = str(record.get("body", ""))
         if category == "scheduler":
             return record.get("level") == "error" or bool(__import__("re").search(
-                r"phase=|进程=已结束|Codex exit=|exception|恢复|recovery|paused|done|failed|错误|异常",
+                r"phase=|进程=已结束|Codex exit=|exception|恢复|recovery|paused|done|failed|错误|异常|notification|invalid model output",
                 body, __import__("re").I,
             ))
         if category in ("train", "evaluate", "worker"):
@@ -725,6 +725,10 @@ def main():
     )
     commands.add_parser("mail-retry", help="补发未发送的任务通知")
     commands.add_parser("mail-status", help="查看收件配置、密钥环状态和持久通知队列")
+    watchdog = commands.add_parser("watchdog", help="核对当前任务的停滞/暂停通知，不启动实验")
+    watchdog_scope = watchdog.add_mutually_exclusive_group()
+    watchdog_scope.add_argument("--project", type=Path, default=Path.cwd())
+    watchdog_scope.add_argument("--all", action="store_true", help="检查所有项目的当前任务（适用独立定时器）")
     proxy = commands.add_parser("proxy", help="管理本机共享代理的人工占用")
     proxy.add_argument("proxy_action", choices=("keep-on", "auto", "status"))
     storage_parser = commands.add_parser("storage", help="审计及安全清理 Agent 存储")
@@ -782,6 +786,35 @@ def main():
             python,
             [python, "-I", str(lab.HERE / "mail_notice.py"), *action.split()],
         )
+    if args.action == "watchdog":
+        import supervisor
+        roots = []
+        if args.all:
+            # Only current runs, never bulk notify obsolete experiment history.
+            for directory in STORE.iterdir() if STORE.is_dir() else []:
+                if directory.is_dir() and not directory.is_symlink():
+                    try:
+                        root = current(directory)
+                    except (OSError, ValueError, TypeError, KeyError):
+                        continue
+                    if root and Path(root).resolve().is_relative_to(directory.resolve()):
+                        roots.append(root)
+        else:
+            root = current(location(args.project.resolve()))
+            if root is None:
+                parser.error("该项目尚无任务")
+            roots.append(root)
+        for root in roots:
+            try:
+                result = supervisor.watchdog_check(root)
+            except (OSError, ValueError, TypeError) as exc:
+                result = "watchdog_check_failed:" + type(exc).__name__
+            print(str(root), result)
+        # If a detached dispatcher died, an independent timer also revives
+        # any due durable outbox, even when the current task already notified.
+        if lab.mail_notice._pending_retry_deadline() is not None:
+            lab.mail_notice.kick()
+        return
     if args.action in ("start", "resume"):
         lab.mail_notice.kick()
     if args.action == "proxy":
