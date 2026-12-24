@@ -1120,7 +1120,7 @@ from lab_stop import EarlyStop；实例 stop=EarlyStop()；每轮若 stop.update
 必须写 analysis.json：actual_config、curve（完整 step/指标 序列）、validation、checkpoints（path/sha256）、sample_metrics、actual_budget、diagnostics。
 方法、划分、初始化、学习率、预算、有效更新均需核对；诊断结论引用具体证据。不得用测试集调参。
 每项 job 必须是结构化对象，包含 method、variant、seed、hypothesis_id、params、dataset_split_hash、initialization_hash、cache_dependencies；同时返回 supplemental、analyzer、domain_analyzer、display_name，未使用时填 null。params 字段按严格 schema 填入一个 JSON 字符串，内容是参数对象；调度器会校验并还原为对象。job 本身不得编码成字符串。实验身份由 Agent 根据不可变字段生成，不得填写 experiment_id、attempt 或结果。
-cache_dependencies 必须是对象数组；每个对象必须包含 checkpoint_hash、dataset_split_hash、method_config_hash、sha256、path 五个字段。没有依赖时填写空数组 []。 method_config_hash 默认必须等于 research.digest(当前 params)。复用冻结共享缓存时，在 params 中添加 cache_binding_manifest={{"path": "绝对路径", "sha256": "文件SHA256"}}（作为 params JSON 字符串的一部分）；该清单必须包含 dependencies 数组，逐项完整记录上述五字段及真实生产配置哈希，调度器核验清单哈希、依赖精确匹配、checkpoint、split 和缓存内容哈希。生产配置哈希须从 provenance 原样读取，不得手抄或改成消费配置哈希。
+cache_dependencies 必须是对象数组；每个对象必须包含 checkpoint_hash、dataset_split_hash、method_config_hash、sha256、path 五个字段。没有依赖时填写空数组 []。method_config_hash 默认必须等于 research.digest(当前 params)。复用冻结共享缓存时，在 params 中添加 cache_binding_manifest={{"path": "绝对路径", "sha256": "文件SHA256"}}（作为 params JSON 字符串的一部分）；该清单必须包含完整 dependencies 数组，逐项记录五字段及真实生产配置哈希。调度器按规范化路径、checkpoint_hash、dataset_split_hash 和 method_config_hash 唯一匹配，并以清单 SHA-256 覆盖模型返回的 sha256 后校验实际缓存内容。不得省略清单依赖。生产配置哈希须从 provenance 原样读取，不得手抄或改成消费配置哈希。
 补充实验须包含 supplemental 对象：question、observations、hypothesis、variables、control、criterion、budget、completion_impact、round、selection_split=validation。
 Research 完成取决于完成合同，不取决于任意指标目标。负结果合法；先诊断共同异常，证据不足时规划有限补充实验。hypotheses.json、completion_evidence.json、public_artifacts.json 的值须为对应 JSON 对象的 JSON 字符串；调度器会统一校验并还原。
 实验代码只读，所有配置和输出位于 LAB_DIR。research_updates 的所有 schema 字段都必须返回；本轮不更新的字段设为 null，调度器忽略 null 并负责写入其余更新；不得伪造完成。只有确认报告为聚合内容且不含敏感信息后，才在 public_artifacts.json 中逐项声明 aggregate_only=true、contains_sensitive_data=false。
@@ -1190,11 +1190,12 @@ def validate_dispatch(root, state, config, jobs):
         existing = registry.get(eid)
         if existing and existing.get("status") in ("running", "succeeded"):
             issues.append({"path": f"jobs[{index}]", "error": f"experiment {eid} is already {existing['status']}", "allowed": "a new method, variant, seed, or explicit recovery of a failed attempt"})
-        for dep_index, dep in enumerate(spec.get("cache_dependencies", [])):
-            try:
-                research.validate_cache_dependency(dep, spec)
-            except (ValueError, OSError, KeyError) as exc:
-                issues.append({"path": f"jobs[{index}].cache_dependencies[{dep_index}]", "error": str(exc), "allowed": "an intact cache bound to this checkpoint, split, and method configuration"})
+        try:
+            spec["cache_dependencies"] = research.validate_cache_dependencies(
+                spec.get("cache_dependencies", []), spec
+            )
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            issues.append({"path": f"jobs[{index}].cache_dependencies", "error": str(exc), "allowed": "all pinned cache dependencies with intact content and matching checkpoint, split, and method configuration"})
         normalized.append(spec)
     if len(existing_plans) + supplemental_total > 6:
         issues.append({"path": "jobs", "error": "combined diagnostic plans exceed the six-plan limit", "allowed": "at most six plans per task"})
@@ -1407,6 +1408,7 @@ def _batch_locked(root, state, config, jobs):
                     f"cache_dependencies[{dependency_index}] missing fields: "
                     + ", ".join(sorted(missing))
                 )
+        spec["cache_dependencies"] = research.validate_cache_dependencies(dependencies, spec)
         folder = base / f"job-{index}"
         folder.mkdir(exist_ok=True)
         config = dict(config, snapshot_store=str(paths.snapshot_store(config, root)))

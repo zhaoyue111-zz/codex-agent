@@ -673,7 +673,98 @@ class Registry:
 
 
 def validate_cache_dependency(dependency, spec):
-    """Check content and semantic bindings without acquiring an owner reference."""
+    """Check and normalize one dependency without acquiring an owner reference."""
+    binding = _cache_manifest_binding(spec)
+    manifest_entries = _read_cache_binding_manifest(binding) if binding is not None else None
+    return _normalize_cache_dependency(dependency, spec, manifest_entries)
+
+
+def validate_cache_dependencies(dependencies, spec):
+    """Validate a complete dependency list and normalize pinned manifest entries."""
+    if not isinstance(dependencies, list):
+        raise ValueError("cache_dependencies must be an array of dependency objects")
+    binding = _cache_manifest_binding(spec)
+    if binding is None:
+        return [validate_cache_dependency(dependency, spec) for dependency in dependencies]
+
+    manifest_entries = _read_cache_binding_manifest(binding)
+    normalized = []
+    matched = set()
+    for dependency in dependencies:
+        entry_index, canonical = _normalize_cache_dependency(
+            dependency, spec, manifest_entries, return_entry_index=True
+        )
+        if entry_index in matched:
+            raise ValueError("duplicate cache dependency for pinned binding manifest entry")
+        matched.add(entry_index)
+        normalized.append(canonical)
+    if matched != set(range(len(manifest_entries))):
+        raise ValueError("cache dependency omitted from pinned binding manifest")
+    return normalized
+
+
+def _cache_manifest_binding(spec):
+    params = spec.get("params", {})
+    if not isinstance(params, dict):
+        raise ValueError("cache dependency params must be an object")
+    if "cache_binding_manifest" not in params:
+        return None
+    binding = params["cache_binding_manifest"]
+    if binding is None:
+        raise ValueError("cache_binding_manifest cannot be null")
+    return binding
+
+
+def _canonical_cache_path(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("cache missing path")
+    try:
+        return str(Path(value).expanduser().resolve(strict=False))
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("invalid cache path") from exc
+
+
+def _read_cache_binding_manifest(binding):
+    if not isinstance(binding, dict) or set(binding) != {"path", "sha256"}:
+        raise ValueError("cache_binding_manifest requires path and sha256")
+    manifest_path = Path(binding["path"]) if isinstance(binding["path"], str) else None
+    expected_hash = binding["sha256"]
+    if (
+        manifest_path is None
+        or not manifest_path.is_absolute()
+        or not isinstance(expected_hash, str)
+        or not re.fullmatch(r"[a-f0-9]{64}", expected_hash)
+    ):
+        raise ValueError("cache binding manifest requires an absolute path and full SHA-256")
+    content = manifest_path.read_bytes()
+    if hashlib.sha256(content).hexdigest() != expected_hash:
+        raise ValueError("cache binding manifest corrupt")
+    try:
+        manifest = json.loads(content)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("cache binding manifest invalid") from exc
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("dependencies"), list):
+        raise ValueError("cache binding manifest requires a dependencies array")
+
+    required = {
+        "checkpoint_hash", "dataset_split_hash", "method_config_hash", "sha256", "path"
+    }
+    entries = []
+    for index, entry in enumerate(manifest["dependencies"]):
+        if not isinstance(entry, dict) or set(entry) != required:
+            raise ValueError(f"cache binding manifest dependency {index} has invalid fields")
+        if any(not isinstance(entry[key], str) or not entry[key].strip() for key in required):
+            raise ValueError(f"cache binding manifest dependency {index} has empty or invalid fields")
+        if not re.fullmatch(r"[a-f0-9]{64}", entry["sha256"]):
+            raise ValueError(f"cache binding manifest dependency {index} requires a full SHA-256")
+        canonical = dict(entry)
+        canonical["path"] = _canonical_cache_path(entry["path"])
+        entries.append(canonical)
+    return entries
+
+
+def _normalize_cache_dependency(dependency, spec, manifest_entries, return_entry_index=False):
+    """Use pinned manifest SHA values as authority, then verify disk content."""
     if not isinstance(dependency, dict):
         raise ValueError(
             "cache dependency must be an object with checkpoint_hash, "
@@ -689,34 +780,50 @@ def validate_cache_dependency(dependency, spec):
     ):
         if not dependency.get(k):
             raise ValueError("cache missing " + k)
-    # Shared frozen evidence has a producer configuration distinct from its
-    # consumer. An explicitly pinned binding manifest authorizes exact entries;
-    # legacy jobs retain the original consumer-params binding.
-    expected_method_hash = digest(spec.get("params", {}))
-    binding = spec.get("params", {}).get("cache_binding_manifest")
-    if binding is not None:
-        if not isinstance(binding, dict) or set(binding) != {"path", "sha256"}:
-            raise ValueError("cache_binding_manifest requires path and sha256")
-        manifest_path = Path(binding["path"])
-        if filehash(manifest_path) != binding["sha256"]:
-            raise ValueError("cache binding manifest corrupt")
-        manifest = json.loads(manifest_path.read_text())
-        if dependency not in manifest.get("dependencies", []):
+    required = {
+        "checkpoint_hash", "dataset_split_hash", "method_config_hash", "sha256", "path"
+    }
+    if set(dependency) != required:
+        raise ValueError("cache dependency has invalid fields")
+
+    entry_index = None
+    canonical = dict(dependency)
+    if manifest_entries is not None:
+        path = _canonical_cache_path(dependency["path"])
+        matches = [
+            (index, entry)
+            for index, entry in enumerate(manifest_entries)
+            if path == entry["path"]
+            and dependency["checkpoint_hash"] == entry["checkpoint_hash"]
+            and dependency["dataset_split_hash"] == entry["dataset_split_hash"]
+            and dependency["method_config_hash"] == entry["method_config_hash"]
+        ]
+        if not matches:
             raise ValueError("cache dependency absent from pinned binding manifest")
-        expected_method_hash = dependency["method_config_hash"]
+        if len(matches) != 1:
+            raise ValueError("ambiguous cache dependency in pinned binding manifest")
+        entry_index, entry = matches[0]
+        canonical = dict(entry)
+        expected_method_hash = entry["method_config_hash"]
+    else:
+        expected_method_hash = digest(spec.get("params", {}))
+
     if (
-        dependency["checkpoint_hash"] != spec["initialization_hash"]
-        or dependency["dataset_split_hash"] != spec["dataset_split_hash"]
-        or dependency["method_config_hash"] != expected_method_hash
+        canonical["checkpoint_hash"] != spec["initialization_hash"]
+        or canonical["dataset_split_hash"] != spec["dataset_split_hash"]
+        or canonical["method_config_hash"] != expected_method_hash
     ):
         raise ValueError("incompatible cache binding")
-    if filehash(Path(dependency["path"])) != dependency["sha256"]:
+    if filehash(Path(canonical["path"])) != canonical["sha256"]:
         raise ValueError("cache corrupt")
+    if return_entry_index:
+        return entry_index, canonical
+    return canonical
 
 
 def cache_acquire(root, dependency, owner, spec):
     """Never delete shared cache/weights. Bind content and all semantic inputs."""
-    validate_cache_dependency(dependency, spec)
+    dependency = validate_cache_dependency(dependency, spec)
     with lock(root):
         p = paths.internal_path(root, "cache_dependencies.json")
         db = read(p, {})

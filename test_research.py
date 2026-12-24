@@ -179,17 +179,63 @@ class ResearchTests(unittest.TestCase):
         manifest.write_text(json.dumps({"dependencies": [dep]}))
         self.spec["params"]["cache_binding_manifest"] = {
             "path": str(manifest), "sha256": r.filehash(manifest)}
-        r.validate_cache_dependency(dep, self.spec)
-        for field in ("checkpoint_hash", "dataset_split_hash", "method_config_hash", "sha256", "path"):
+        model_dep = dict(dep, sha256="model-transcribed-sha256-is-wrong")
+        normalized = r.validate_cache_dependency(model_dep, self.spec)
+        self.assertEqual(normalized["sha256"], dep["sha256"])
+        self.assertEqual(normalized["path"], str(cache.resolve()))
+        r.cache_acquire(self.root, model_dep, "one", self.spec)
+        stored = next(iter(r.read(self.root / "cache_dependencies.json").values()))
+        self.assertEqual(stored["dependency"]["sha256"], dep["sha256"])
+
+        for field in ("checkpoint_hash", "dataset_split_hash", "method_config_hash", "path"):
             altered = dict(dep, **{field: "wrong"})
             with self.assertRaises(ValueError):
                 r.validate_cache_dependency(altered, self.spec)
+        normalized = r.validate_cache_dependency(dict(dep, sha256="wrong"), self.spec)
+        self.assertEqual(normalized["sha256"], dep["sha256"])
+        with self.assertRaises(ValueError):
+            r.validate_cache_dependencies([], self.spec)
         cache.write_text("corrupt")
         with self.assertRaises(ValueError):
-            r.validate_cache_dependency(dep, self.spec)
+            r.validate_cache_dependency(model_dep, self.spec)
+        cache.write_text("frozen evidence")
         manifest.write_text("{}")
         with self.assertRaises(ValueError):
-            r.validate_cache_dependency(dep, self.spec)
+            r.validate_cache_dependency(model_dep, self.spec)
+
+    def test_scheduler_normalizes_model_cache_sha_from_pinned_manifest(self):
+        cache = self.root / "scheduler-cache"
+        cache.write_text("weights")
+        dep = dict(path=str(cache), sha256=r.filehash(cache),
+                   checkpoint_hash="init", dataset_split_hash="split",
+                   method_config_hash="producer-config")
+        manifest = self.root / "scheduler-binding.json"
+        manifest.write_text(json.dumps({"dependencies": [dep]}))
+        spec = dict(self.spec, params={
+            **self.spec["params"],
+            "cache_binding_manifest": {"path": str(manifest), "sha256": r.filehash(manifest)},
+        }, cache_dependencies=[dict(dep, sha256="incorrect-model-value")])
+
+        normalized = lab.validate_dispatch(
+            self.root,
+            {"round": 0, "searches": 0, "repairs": 0},
+            {"gpus": [0], "max_searches": 1},
+            [spec],
+        )
+        self.assertEqual(normalized[0]["cache_dependencies"][0]["sha256"], dep["sha256"])
+
+    def test_pinned_manifest_rejects_ambiguous_entries(self):
+        cache = self.root / "ambiguous-cache"
+        cache.write_text("weights")
+        dep = dict(path=str(cache), sha256=r.filehash(cache),
+                   checkpoint_hash="init", dataset_split_hash="split",
+                   method_config_hash="producer-config")
+        manifest = self.root / "ambiguous-binding.json"
+        manifest.write_text(json.dumps({"dependencies": [dep, dep]}))
+        self.spec["params"]["cache_binding_manifest"] = {
+            "path": str(manifest), "sha256": r.filehash(manifest)}
+        with self.assertRaises(ValueError):
+            r.validate_cache_dependencies([dep], self.spec)
 
     def test_disk_pause(self):
         with patch("research.shutil.disk_usage") as usage:
